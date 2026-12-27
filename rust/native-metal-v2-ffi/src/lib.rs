@@ -11355,8 +11355,8 @@ fn batch_commit_impl(
                 }
             }
             let a650_seqno_va: u64 = if d.chip_id == 0x0605_0002u32 {
-                if let Some((gen, _, va)) = g.a650_seqno_bo {
-                    if gen == as_gen && va != 0 {
+                if let Some((bo_gen, _, va)) = g.a650_seqno_bo {
+                    if bo_gen == as_gen && va != 0 {
                         va
                     } else {
                         0
