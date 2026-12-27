@@ -26,8 +26,11 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install Meson/Ninja/Mako/PyYAML
+      - name: Install Meson/Ninja/Mako/PyYAML/Bison
         run: |
+          HOMEBREW_NO_AUTO_UPDATE=1 brew install bison
+          echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
+          "$(brew --prefix bison)/bin/bison" --version | head -n 1
           python3 -m pip install --upgrade pip meson ninja mako pyyaml packaging
           meson --version
           ninja --version
@@ -46,7 +49,7 @@ jobs:
         with:
           path: |
             ${{ runner.temp }}/mesa-build
-          key: mesa-85fda3b36405-ios16-arm64-${{ runner.os }}-v3
+          key: mesa-85fda3b36405-ios16-arm64-${{ runner.os }}-v4
 
       - name: Fetch pinned Mesa 85fda3b36405
         run: |
