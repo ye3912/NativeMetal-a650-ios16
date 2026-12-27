@@ -1552,6 +1552,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
             std::unordered_map<uint64_t, std::pair<uint32_t, uint32_t>> pool_dedup;
             IbWriter scratch_gw{[] {
                 IbLimits lim{};
+                lim.chip_id = NM_ADRENO650_CHIP_ID;
                 lim.max_dwords_per_ib = 512u;
                 lim.max_bo_refs_per_ib = 0u;
                 lim.max_relocs_per_ib = 0u;
@@ -1953,7 +1954,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 // + SYSMEM SB6_FS_TEX load (9 dwords) after a framebuffer-fetch pipeline
                 // + optional SYSMEM GRAS_SC_CNTL single_prim_mode toggle (2 dwords)
                 // + Fast-Z RB/GRAS_SU/SP_RENDER_CNTL inline regs & S8 late-Z override (+12 dwords).
-                return ((c.inline_args[2] != 0ULL && c.inline_args[3] != 0ULL) ? 78u : 414u) +
+                return ((c.inline_args[2] != 0ULL && c.inline_args[3] != 0ULL) ? 82u : 418u) +
                        ((bind_fb_fetch_mask(c) != 0u) ? 12u : 0u);
             case NM_CMD_SET_VIEWPORT_SCISSOR: {
                 const uint32_t cnt = (c.payload_bytes >= sizeof(NmViewportScissorPayload))
@@ -1970,7 +1971,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 return (c.payload_bytes == 0u && c.inline_args[2] != 0ULL)
                     ? 8u
                     : (8u + ((c.payload_bytes + 15u) / 16u) * 4u);
-            case NM_CMD_SET_GRAPHICS_BINDLESS: return 8u;
+            case NM_CMD_SET_GRAPHICS_BINDLESS: return 12u;
             case NM_CMD_SET_SHADER_UBO: return 8u;
             case NM_CMD_SET_FS_PREFETCH: return 16u;
             case NM_CMD_DRAW_PRIMITIVES: return 38u;
@@ -8024,6 +8025,13 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                            });
                     st = writer.emit_reg64(bl_desc, 0);
                     if (st != NM_EMIT_OK) return st;
+                    const auto hlsq_cs_bl = __HLSQ_CS_BINDLESS_BASE_DESCRIPTOR<A6XX>(
+                        0, {
+                               .desc_size = BINDLESS_DESCRIPTOR_64B,
+                               .qword = bindless_va,
+                           });
+                    st = writer.emit_reg64(hlsq_cs_bl, 0);
+                    if (st != NM_EMIT_OK) return st;
 
                     const auto upd = SP_UPDATE_CNTL(A6XX, .cs_bindless = 0x1Fu);
                     st = writer.emit_reg32(upd);
@@ -8329,6 +8337,13 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                .qword = bindless_va,
                            });
                     st = writer.emit_reg64(bl_desc, 0);
+                    if (st != NM_EMIT_OK) return st;
+                    const auto hlsq_cs_bl = __HLSQ_CS_BINDLESS_BASE_DESCRIPTOR<A6XX>(
+                        0, {
+                               .desc_size = BINDLESS_DESCRIPTOR_64B,
+                               .qword = bindless_va,
+                           });
+                    st = writer.emit_reg64(hlsq_cs_bl, 0);
                     if (st != NM_EMIT_OK) return st;
                     st = writer.emit_reg32(SP_UPDATE_CNTL(A6XX, .cs_bindless = 0x1Fu));
                     if (st != NM_EMIT_OK) return st;
@@ -11234,6 +11249,7 @@ NmEmitStatus nm_pm4_a740_compile_pso_draw_state(
     try {
 #endif
         nm::pm4::IbLimits lim{};
+        lim.chip_id = NM_ADRENO650_CHIP_ID;
         lim.max_segments = 1;
         lim.emit_ib1_preamble = false;
         lim.max_dwords_per_ib = 1024u;
@@ -11281,6 +11297,7 @@ NmEmitStatus nm_pm4_a740_compile_pso_draw_state_binning(
     try {
 #endif
         nm::pm4::IbLimits lim{};
+        lim.chip_id = NM_ADRENO650_CHIP_ID;
         lim.max_segments = 1;
         lim.emit_ib1_preamble = false;
         lim.max_dwords_per_ib = 1024u;

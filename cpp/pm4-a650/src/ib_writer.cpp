@@ -359,7 +359,7 @@ NmEmitStatus IbWriter::open_segment(bool is_continuation) {
                 return st;
             }
             bool restored_any_bl = false;
-            for (uint32_t s = 0; s < 8u; ++s) {
+            for (uint32_t s = 0; s < 5u; ++s) {
                 if (compute_state_.bindless_va[s] != 0ULL) {
                     if (compute_state_.bindless_tokens[s].id != 0ULL) {
                         st = add_bo_ref(compute_state_.bindless_tokens[s]);
@@ -372,6 +372,13 @@ NmEmitStatus IbWriter::open_segment(bool is_continuation) {
                            });
                     st = emit_reg64(bl_desc, 0);
                     if (st != NM_EMIT_OK) return st;
+                    const auto hlsq_cs_bl = __HLSQ_CS_BINDLESS_BASE_DESCRIPTOR<A6XX>(
+                        s, {
+                               .desc_size = BINDLESS_DESCRIPTOR_64B,
+                               .qword = compute_state_.bindless_va[s],
+                           });
+                    st = emit_reg64(hlsq_cs_bl, 0);
+                    if (st != NM_EMIT_OK) return st;
                     restored_any_bl = true;
                 }
             }
@@ -381,7 +388,7 @@ NmEmitStatus IbWriter::open_segment(bool is_continuation) {
             }
         }
         bool restored_gfx_bl = false;
-        for (uint32_t s = 0; s < 8u; ++s) {
+        for (uint32_t s = 0; s < 5u; ++s) {
             if (gfx_bindless_va_[s] != 0ULL) {
                 if (gfx_bindless_tokens_[s].id != 0ULL) {
                     st = add_bo_ref(gfx_bindless_tokens_[s]);
@@ -393,6 +400,13 @@ NmEmitStatus IbWriter::open_segment(bool is_continuation) {
                            .qword = gfx_bindless_va_[s],
                        });
                 st = emit_reg64(bl_desc, 0);
+                if (st != NM_EMIT_OK) return st;
+                const auto hlsq_gfx_bl = __HLSQ_BINDLESS_BASE_DESCRIPTOR<A6XX>(
+                    s, {
+                           .desc_size = BINDLESS_DESCRIPTOR_64B,
+                           .qword = gfx_bindless_va_[s],
+                       });
+                st = emit_reg64(hlsq_gfx_bl, 0);
                 if (st != NM_EMIT_OK) return st;
                 restored_gfx_bl = true;
             }
@@ -2419,13 +2433,20 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
         { .reg = REG_A6XX_PC_MODE_CNTL, .value = 0x1fu },
         { .reg = REG_A6XX_PC_POWER_CNTL, .value = 2u },
         { .reg = REG_A6XX_VFD_POWER_CNTL, .value = 2u },
-        A6XX_TPL1_DBG_ECO_CNTL(.dword = 0x00108000u),
+        // Mesa freedreno_devices.py:551 & tu_cmd_buffer.cc:2327-2352 (Adreno 650v2 a6xx_gen3):
+        A6XX_TPL1_DBG_ECO_CNTL(.dword = 0x01008000u),
+        TPL1_UNKNOWN_B605(A6XX, .dword = 0x44u),
         { .reg = REG_A6XX_GRAS_DBG_ECO_CNTL, .value = 0x0u },
         A6XX_SP_CHICKEN_BITS(.dword = 0x00001400u),
         A6XX_SP_DBG_ECO_CNTL(.dword = 0x01000000u),
         { .reg = REG_A6XX_HLSQ_DBG_ECO_CNTL, .value = 0x0u },
+        HLSQ_UNKNOWN_BE00(A6XX, .dword = 0x80u),
+        HLSQ_UNKNOWN_BE01(A6XX, .dword = 0x0u),
+        HLSQ_SHARED_CONSTS(A6XX, .enable = false),
         { .reg = REG_A6XX_VPC_DBG_ECO_CNTL, .value = 0x02000000u },
         { .reg = REG_A6XX_UCHE_UNKNOWN_0E12, .value = 0x1u },
+        A6XX_RB_UNKNOWN_8819(.dword = 0x0u),
+        A6XX_RB_UNKNOWN_881A(.dword = 0x0u),
     };
     for (const auto &r : a650_magic) {
         st = emit_reg32(r);
@@ -2714,7 +2735,9 @@ NmEmitStatus IbWriter::emit_compute_pipeline_state(const PersistentComputeState 
         A6XX,
         .cs_state = true,
         .cs_uav = true,
+        .cs_shared_const = true,
     );
+    const auto hlsq_shared = HLSQ_SHARED_CONSTS(A6XX, .enable = false);
     const auto cs_const_cfg = SP_CS_CONST_CONFIG(
         A6XX,
         .constlen = state.constlen_vec4s,
@@ -2784,32 +2807,19 @@ NmEmitStatus IbWriter::emit_compute_pipeline_state(const PersistentComputeState 
         !is_valid_wie_shared_gpr(state.wgoffset_constid)) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
-    const auto cs_wie_0 = A6XX_SP_CS_WIE_CNTL_0(
+    // Mesa tu_shader.cc:2495-2505: A650 (CHIP == A6XX, has_lpac == false, supports_double_threadsize == true)
+    // programs SP_CS_CONST_CONFIG_0 (0xb997) + SP_CS_WGE_CNTL (0xb998), NOT A7XX/LPAC SP_CS_WIE_CNTL_0/1!
+    const auto cs_const_cfg0 = SP_CS_CONST_CONFIG_0(A6XX, 
         .wgidconstid = state.wgid_constid,
         .wgsizeconstid = state.wgsize_constid,
         .wgoffsetconstid = state.wgoffset_constid,
         .localidregid = state.local_id_regid,
     );
-    const auto cs_wie_1 = SP_CS_WIE_CNTL_1(
-        A6XX,
-        .linearlocalidregid = state.linear_local_id_regid,
-        .threadsize = ts,
-        .workitemrastorder = state.workitem_rast_tiled
-            ? WORKITEMRASTORDER_TILED
-            : WORKITEMRASTORDER_LINEAR,
-    );
-    // Mesa tu_shader.cc:2225,2238 & golden 07_api_boundary__pid2909__sub5.txt:2997 (A-P0.4):
-    // always emit SP_PS_WAVE_CNTL = THREAD64 and SP_CS_HYSTERESIS(A6XX, 0) alongside compute pipeline state.
-    const auto cs_hysteresis = SP_CS_HYSTERESIS(A6XX, .dword = 0);
-    const auto ps_wave_cs = SP_PS_WAVE_CNTL(
-        A6XX,
-        .threadsize = THREAD64,
-        .varyings = false,
-    );
 
-    const std::pair<uint32_t, uint32_t> bunch[20] = {
+    const std::pair<uint32_t, uint32_t> bunch[19] = {
         {sp_mode.reg, static_cast<uint32_t>(sp_mode.value)},
         {sp_update.reg, static_cast<uint32_t>(sp_update.value)},
+        {hlsq_shared.reg, static_cast<uint32_t>(hlsq_shared.value)},
         {cs_const_cfg.reg, static_cast<uint32_t>(cs_const_cfg.value)},
         {cs_config.reg, static_cast<uint32_t>(cs_config.value)},
         {cs_cntl_0.reg, static_cast<uint32_t>(cs_cntl_0.value)},
@@ -2824,14 +2834,10 @@ NmEmitStatus IbWriter::emit_compute_pipeline_state(const PersistentComputeState 
         {cs_pvt_stack.reg, static_cast<uint32_t>(cs_pvt_stack.value)},
         {cs_vgs.reg, static_cast<uint32_t>(cs_vgs.value)},
         {cs_cntl_1.reg, static_cast<uint32_t>(cs_cntl_1.value)},
+        {cs_const_cfg0.reg, static_cast<uint32_t>(cs_const_cfg0.value)},
         {cs_wge.reg, static_cast<uint32_t>(cs_wge.value)},
-        {cs_wie_0.reg, static_cast<uint32_t>(cs_wie_0.value)},
-        {cs_wie_1.reg, static_cast<uint32_t>(cs_wie_1.value)},
-        {cs_hysteresis.reg, static_cast<uint32_t>(cs_hysteresis.value)},
     };
-    NmEmitStatus st = emit_context_reg_bunch(bunch, 20);
-    if (st != NM_EMIT_OK) return st;
-    return emit_reg32(ps_wave_cs);
+    return emit_context_reg_bunch(bunch, 19);
 }
 
 NmEmitStatus IbWriter::sync_compute_threadsize(bool thread128, uint32_t wg_tile_height,
@@ -2869,20 +2875,11 @@ NmEmitStatus IbWriter::sync_compute_threadsize(bool thread128, uint32_t wg_tile_
         .wgtilewidth = compute_state_.wg_tile_width > 0 ? compute_state_.wg_tile_width : 4u,
         .wgtileheight = compute_state_.wg_tile_height > 0 ? compute_state_.wg_tile_height : 4u,
     );
-    const auto cs_wie_1 = SP_CS_WIE_CNTL_1(
-        A6XX,
-        .linearlocalidregid = compute_state_.linear_local_id_regid,
-        .threadsize = ts,
-        .workitemrastorder = compute_state_.workitem_rast_tiled
-            ? WORKITEMRASTORDER_TILED
-            : WORKITEMRASTORDER_LINEAR,
-    );
-    const std::pair<uint32_t, uint32_t> bunch[3] = {
+    const std::pair<uint32_t, uint32_t> bunch[2] = {
         {cs_cntl_0.reg, static_cast<uint32_t>(cs_cntl_0.value)},
         {cs_wge.reg, static_cast<uint32_t>(cs_wge.value)},
-        {cs_wie_1.reg, static_cast<uint32_t>(cs_wie_1.value)},
     };
-    return emit_context_reg_bunch(bunch, 3);
+    return emit_context_reg_bunch(bunch, 2);
 }
 
 NmEmitStatus IbWriter::finish(SegmentedBatch &out) {

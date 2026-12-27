@@ -2567,7 +2567,9 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
         A6XX,
         .vs_state = true, .hs_state = true, .ds_state = true, .gs_state = true,
         .fs_state = !binning_only, .gfx_uav = true,
+        .gfx_shared_const = true,
     );
+    const auto hlsq_shared = HLSQ_SHARED_CONSTS(A6XX, .enable = false);
 
     // ---- Vertex Shader (SP_VS_*) ----
     const auto vs_cntl0 = A6XX_SP_VS_CNTL_0(
@@ -2782,12 +2784,11 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
         .z_mode = force_late_z ? A6XX_LATE_Z : A6XX_EARLY_Z);
     const auto gras_z_plane = GRAS_SU_DEPTH_PLANE_CNTL(
         A6XX, .z_mode = force_late_z ? A6XX_LATE_Z : A6XX_EARLY_Z);
+    // Mesa tu_shader.cc:2633-2639: CONSTSLOTID/CONSTSLOTID4COORD(0x1ff) are CHIP >= A7XX only.
     const auto sp_init_tex = A6XX_SP_PS_INITIAL_TEX_LOAD_CNTL(
         .count = 0u,
         .ij_write_disable = !uses_ij_persp,
         .endofquad = prefetch_eoq,
-        .constslotid = 0x1FFu,
-        .constslotid4coord = 0x1FFu,
     );
     const auto sp_lb_limit = SP_LB_PARAM_LIMIT(A6XX, .primallocthreshold = 7u);
 
@@ -2902,10 +2903,16 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
         .vp_clip_code_ignore = true,
     );
 
-    // A740 (a7xx_gen2) has `has_implicit_fragface_fragcoord_ij_linear = True` (freedreno_devices.py:820,
-    // tu_shader.cc:2426-2485): only IJ_PERSP_CENTER_RHW forces ij_linear_{pixel,sample}, NOT frag_face/fragcoord!
-    const bool need_size = valid_regid(ij_regid[3]) && !sample_shading;
-    const bool need_size_persamp = valid_regid(ij_regid[3]) && sample_shading;
+    // A650 (a6xx_gen3) has `has_implicit_fragface_fragcoord_ij_linear = False` (Mesa tu_shader.cc:2720-2728):
+    // frag_face or fragcoord_compmask != 0 MUST enable ij_linear_pixel alongside IJ_PERSP_CENTER_RHW!
+    bool need_size = (frag_face || fragcoord_compmask != 0u);
+    bool need_size_persamp = false;
+    if (valid_regid(ij_regid[3])) {
+        if (sample_shading)
+            need_size_persamp = true;
+        else
+            need_size = true;
+    }
     const bool interp_ij_persp_pixel = link_ext ? valid_regid(ij_regid[0]) : (uses_ij_persp || has_varyings);
     const auto gras_interp = GRAS_CL_INTERP_CNTL(
         A6XX,
@@ -2974,6 +2981,7 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
         const std::pair<uint32_t, uint32_t> prog_cfg_crb[] = {
             {sp_mode.reg, static_cast<uint32_t>(sp_mode.value)},
             {sp_upd.reg, static_cast<uint32_t>(sp_upd.value)},
+            {hlsq_shared.reg, static_cast<uint32_t>(hlsq_shared.value)},
             {vs_ccfg.reg, static_cast<uint32_t>(vs_ccfg.value)},
             {hs_ccfg.reg, static_cast<uint32_t>(hs_ccfg.value)},
             {ds_ccfg.reg, static_cast<uint32_t>(ds_ccfg.value)},
@@ -3377,7 +3385,9 @@ NmEmitStatus emit_render_pipeline_state_binning_impl(
         A6XX,
         .vs_state = true, .hs_state = true, .ds_state = true, .gs_state = true,
         .fs_state = false, .gfx_uav = true,
+        .gfx_shared_const = true,
     );
+    const auto hlsq_shared = HLSQ_SHARED_CONSTS(A6XX, .enable = false);
 
     const auto vs_cntl0 = A6XX_SP_VS_CNTL_0(
         .threadmode = MULTI,
@@ -3511,6 +3521,7 @@ NmEmitStatus emit_render_pipeline_state_binning_impl(
         const std::pair<uint32_t, uint32_t> prog_cfg_crb[] = {
             {sp_mode.reg, static_cast<uint32_t>(sp_mode.value)},
             {sp_upd.reg, static_cast<uint32_t>(sp_upd.value)},
+            {hlsq_shared.reg, static_cast<uint32_t>(hlsq_shared.value)},
             {vs_ccfg.reg, static_cast<uint32_t>(vs_ccfg.value)},
             {hs_ccfg.reg, static_cast<uint32_t>(hs_ccfg.value)},
             {ds_ccfg.reg, static_cast<uint32_t>(ds_ccfg.value)},
@@ -4763,12 +4774,18 @@ NmEmitStatus emit_graphics_constants_indirect(IbWriter &writer, uint32_t stage, 
 
 NmEmitStatus emit_graphics_bindless(IbWriter &writer, uint32_t slot, uint64_t bindless_va,
                                     bool emit_update_cntl) {
-    if (slot >= 8 || bindless_va == 0 || (bindless_va & 0x3Fu) != 0) {
+    // A6XX has 5 bindless sets (0..4) and requires BOTH SP_GFX_BINDLESS_BASE (0xab10)
+    // and HLSQ_BINDLESS_BASE (0xbb20) (Mesa tu_cmd_buffer.cc:4901-4922).
+    if (slot >= 5 || bindless_va == 0 || (bindless_va & 0x3Fu) != 0) {
         return NM_EMIT_ERR_INVALID_ALIGNMENT;
     }
     const auto bl = __SP_GFX_BINDLESS_BASE_DESCRIPTOR<A6XX>(
         slot, {.desc_size = BINDLESS_DESCRIPTOR_64B, .qword = bindless_va});
     NmEmitStatus st = writer.emit_reg64(bl, 0);
+    if (st != NM_EMIT_OK) return st;
+    const auto hlsq_bl = __HLSQ_BINDLESS_BASE_DESCRIPTOR<A6XX>(
+        slot, {.desc_size = BINDLESS_DESCRIPTOR_64B, .qword = bindless_va});
+    st = writer.emit_reg64(hlsq_bl, 0);
     if (st != NM_EMIT_OK) return st;
     if (!emit_update_cntl) return NM_EMIT_OK;
     return emit_graphics_bindless_update(writer, static_cast<uint8_t>(1u << slot));
@@ -4784,12 +4801,18 @@ NmEmitStatus emit_graphics_bindless_update(IbWriter &writer, uint8_t slot_mask) 
 }
 
 NmEmitStatus emit_compute_bindless(IbWriter &writer, uint32_t slot, uint64_t bindless_va) {
-    if (slot >= 8 || bindless_va == 0 || (bindless_va & 0x3Fu) != 0) {
+    // A6XX has 5 bindless sets (0..4) and requires BOTH SP_CS_BINDLESS_BASE (0xa9e8)
+    // and HLSQ_CS_BINDLESS_BASE (0xb9c0) (Mesa tu_cmd_buffer.cc:4901-4922).
+    if (slot >= 5 || bindless_va == 0 || (bindless_va & 0x3Fu) != 0) {
         return NM_EMIT_ERR_INVALID_ALIGNMENT;
     }
     const auto bl = __SP_CS_BINDLESS_BASE_DESCRIPTOR<A6XX>(
         slot, {.desc_size = BINDLESS_DESCRIPTOR_64B, .qword = bindless_va});
     NmEmitStatus st = writer.emit_reg64(bl, 0);
+    if (st != NM_EMIT_OK) return st;
+    const auto hlsq_bl = __HLSQ_CS_BINDLESS_BASE_DESCRIPTOR<A6XX>(
+        slot, {.desc_size = BINDLESS_DESCRIPTOR_64B, .qword = bindless_va});
+    st = writer.emit_reg64(hlsq_bl, 0);
     if (st != NM_EMIT_OK) return st;
     return writer.emit_reg32(SP_UPDATE_CNTL(A6XX, .cs_bindless = 0x1Fu));
 }
@@ -4846,12 +4869,11 @@ NmEmitStatus emit_fs_prefetch_state(IbWriter &writer, const NmFsPrefetchPayload 
     if (pl.count > 4u) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
+    // Mesa tu_shader.cc:2633-2639: CONSTSLOTID/CONSTSLOTID4COORD(0x1ff) are CHIP >= A7XX only.
     const auto cntl = A6XX_SP_PS_INITIAL_TEX_LOAD_CNTL(
         .count = pl.count,
         .ij_write_disable = (pl.ij_write_disable != 0),
         .endofquad = (pl.end_of_quad != 0),
-        .constslotid = 0x1FFu,
-        .constslotid4coord = 0x1FFu,
     );
     uint32_t load_words[5] = {static_cast<uint32_t>(cntl.value), 0, 0, 0, 0};
     for (uint32_t i = 0; i < pl.count; ++i) {
