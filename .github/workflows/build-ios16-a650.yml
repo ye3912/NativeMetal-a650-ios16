@@ -28,7 +28,7 @@ jobs:
 
       - name: Install Meson/Ninja/Mako/PyYAML
         run: |
-          python3 -m pip install --upgrade pip meson ninja mako pyyaml
+          python3 -m pip install --upgrade pip meson ninja mako pyyaml packaging
           meson --version
           ninja --version
 
