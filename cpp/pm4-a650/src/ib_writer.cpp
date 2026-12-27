@@ -2433,15 +2433,19 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
     }
     mark_ccu_cntl_emitted();
 
-    const uint32_t bicubic_weights[5] = {
-        static_cast<uint32_t>(TPL1_BICUBIC_WEIGHTS_TABLE_REG(A6XX, 0, .dword = 0x00000000u).value),
-        static_cast<uint32_t>(TPL1_BICUBIC_WEIGHTS_TABLE_REG(A6XX, 1, .dword = 0x3fe05ff4u).value),
-        static_cast<uint32_t>(TPL1_BICUBIC_WEIGHTS_TABLE_REG(A6XX, 2, .dword = 0x3fa0ebeeu).value),
-        static_cast<uint32_t>(TPL1_BICUBIC_WEIGHTS_TABLE_REG(A6XX, 3, .dword = 0x3f5193edu).value),
-        static_cast<uint32_t>(TPL1_BICUBIC_WEIGHTS_TABLE_REG(A6XX, 4, .dword = 0x3f0243f0u).value),
-    };
-    st = emit_pkt4(TPL1_BICUBIC_WEIGHTS_TABLE_REG(A6XX, 0, .dword = 0u).reg, bicubic_weights, 5);
-    if (st != NM_EMIT_OK) return st;
+    // Adreno 650v2 (0x06050002): TPL1_BICUBIC_WEIGHTS_TABLE (0xb608..0xb60f) is in KMD
+    // CP_PROTECT_REG nordwr; Mesa tu_cmd_buffer.cc only writes it on CHIP == A7XX.
+    if (!is_a650()) {
+        const uint32_t bicubic_weights[5] = {
+            static_cast<uint32_t>(TPL1_BICUBIC_WEIGHTS_TABLE_REG(A6XX, 0, .dword = 0x00000000u).value),
+            static_cast<uint32_t>(TPL1_BICUBIC_WEIGHTS_TABLE_REG(A6XX, 1, .dword = 0x3fe05ff4u).value),
+            static_cast<uint32_t>(TPL1_BICUBIC_WEIGHTS_TABLE_REG(A6XX, 2, .dword = 0x3fa0ebeeu).value),
+            static_cast<uint32_t>(TPL1_BICUBIC_WEIGHTS_TABLE_REG(A6XX, 3, .dword = 0x3f5193edu).value),
+            static_cast<uint32_t>(TPL1_BICUBIC_WEIGHTS_TABLE_REG(A6XX, 4, .dword = 0x3f0243f0u).value),
+        };
+        st = emit_pkt4(TPL1_BICUBIC_WEIGHTS_TABLE_REG(A6XX, 0, .dword = 0u).reg, bicubic_weights, 5);
+        if (st != NM_EMIT_OK) return st;
+    }
 
     // 4. Adreno 740 static registers via PKT4 (matching Mesa tu6_init_static_regs & golden
     //    Turnip captures; avoids emitting PKT4-only mode/cntl regs inside CP_CONTEXT_REG_BUNCH).
