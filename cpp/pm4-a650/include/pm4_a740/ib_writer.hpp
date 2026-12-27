@@ -40,6 +40,9 @@ extern std::atomic<uint8_t> g_fast_sync_log_active;
 void count_fast_sync_inv7(NmBarrierOrigin origin);
 } // namespace detail
 
+// Implemented in emitter.cpp; returns thread-local writable GPU VA sink for A6XX *_TS events.
+uint64_t a650_seqno_dummy_va();
+
 struct IbLimits {
     uint32_t max_dwords_per_ib = 16384;
     uint32_t max_bo_refs_per_ib = 256;
@@ -387,6 +390,11 @@ public:
         if (__builtin_expect(count > 0x3FFFu || (count > 0u && !payload), 0)) {
             return NM_EMIT_ERR_INVALID_ARGUMENT;
         }
+        const enum adreno_pm4_type3_packets orig_opcode = opcode;
+        const uint32_t orig_ev = (orig_opcode == CP_EVENT_WRITE7 && count > 0u && payload)
+            ? (payload[0] & 0x3Fu) : 0x3Fu;
+        const uint32_t orig_ev8 = (orig_opcode == CP_EVENT_WRITE7 && count > 0u && payload)
+            ? (payload[0] & 0xFFu) : 0xFFu;
         uint32_t a650_ev_buf[4] = {};
         if (is_a650()) {
             switch (opcode) {
@@ -394,6 +402,7 @@ public:
                 case CP_BV_BR_COUNT_OPS:
                 case CP_MODIFY_TIMESTAMP:
                 case CP_CCHE_INVALIDATE:
+                case CP_MEM_TO_SCRATCH_MEM:
                     return NM_EMIT_OK;
                 case CP_WAIT_TIMESTAMP:
                     opcode = CP_WAIT_FOR_IDLE;
@@ -406,20 +415,97 @@ public:
                     }
                     break;
                 case CP_EVENT_WRITE7: {
-                    uint32_t ev = payload[0] & 0x3fu;
-                    if (ev == 51u) ev = 49u; /* CACHE_INVALIDATE7 -> CACHE_INVALIDATE */
-                    else if (ev == 40u) ev = 38u; /* LRZ_CACHE_INVALIDATE -> LRZ_FLUSH_INVALIDATE */
-                    uint32_t n = 1u;
-                    a650_ev_buf[0] = ev;
-                    if ((payload[0] & 0x08000000u) != 0u && count >= 3u) {
-                        a650_ev_buf[0] |= 0x40000000u;
+                    if (count == 0u || !payload) return NM_EMIT_ERR_INVALID_ARGUMENT;
+                    const uint32_t w0 = payload[0];
+                    const uint32_t ev7 = w0 & 0x3Fu;
+                    const bool write_en = (w0 & 0x08000000u) != 0u;
+                    const uint32_t write_src = (w0 >> 20) & 0x7u;
+                    const bool irq_en = (w0 & 0x80000000u) != 0u;
+
+                    // Exact Mesa freedreno_gpu_event.h + tu_cmd_buffer.cc A6XX event translation:
+                    // A7XX *_CLEAN / CACHE_FLUSH7 map to A6XX *_TS events with needs_seqno = true
+                    // (CP_EVENT_WRITE count=4 writing to a valid writable GPU VA, never VA 0).
+                    uint32_t ev6 = ev7;
+                    bool needs_seqno = false;
+                    bool to_wfi = false;
+                    switch (ev7) {
+                        case 0x01u: /* DUMMY_EVENT (A7XX-only; PS_DEALLOC on A5XX) */
+                        case 0x1Fu: /* CCU_END_RESOLVE_GROUP (A7XX-only) */
+                        case 0x29u: /* LRZ_Q_CACHE_INVALIDATE (A7XX-only) */
+                            if (!write_en) return NM_EMIT_OK;
+                            ev6 = 0x3Fu; /* DEBUG_LABEL */
+                            break;
+                        case 0x24u: /* LRZ_FLIP_BUFFER (A7XX-only) -> DEBUG_LABEL */
+                        case 0x28u: /* LRZ_CACHE_INVALIDATE (A7XX-only; BLIT_OP_COPY_2D on A6XX) -> DEBUG_LABEL */
+                            ev6 = 0x3Fu;
+                            break;
+                        case 0x35u: /* SUBPASS_FENCE (A7XX-only) -> CP_WAIT_FOR_IDLE */
+                            if (!write_en) to_wfi = true;
+                            else ev6 = 0x3Fu;
+                            break;
+                        case 0x33u: /* CACHE_INVALIDATE7 (A7XX-only) -> CACHE_INVALIDATE (A6XX) */
+                            ev6 = 0x31u;
+                            break;
+                        case 0x31u: /* CACHE_CLEAN (A7XX; on A6XX 0x31 is CACHE_INVALIDATE!) -> CACHE_FLUSH_TS */
+                        case 0x32u: /* CACHE_FLUSH7 (A7XX-only) -> CACHE_FLUSH_TS */
+                            ev6 = 0x04u;
+                            needs_seqno = true;
+                            break;
+                        case 0x21u: /* CCU_CLEAN_COLOR (A7XX-only) -> PC_CCU_FLUSH_COLOR_TS */
+                            ev6 = 0x1Du;
+                            needs_seqno = true;
+                            break;
+                        case 0x20u: /* CCU_CLEAN_DEPTH (A7XX-only) -> PC_CCU_FLUSH_DEPTH_TS */
+                            ev6 = 0x1Cu;
+                            needs_seqno = true;
+                            break;
+                        case 0x1Au: /* CCU_RESOLVE_CLEAN -> PC_CCU_RESOLVE_TS */
+                            ev6 = 0x1Au;
+                            needs_seqno = true;
+                            break;
+                        case 0x04u: /* CACHE_FLUSH_TS */
+                        case 0x16u: /* RB_DONE_TS */
+                        case 0x1Cu: /* PC_CCU_FLUSH_DEPTH_TS */
+                        case 0x1Du: /* PC_CCU_FLUSH_COLOR_TS */
+                            needs_seqno = true;
+                            break;
+                        default:
+                            break;
+                    }
+                    if (to_wfi) {
+                        opcode = CP_WAIT_FOR_IDLE;
+                        payload = nullptr;
+                        count = 0u;
+                        break;
+                    }
+                    if (write_en && count >= 3u) {
+                        a650_ev_buf[0] = ev6 |
+                            ((write_src == 2u || write_src == 3u) ? 0x40000000u : 0u) |
+                            (irq_en ? 0x80000000u : 0u);
                         a650_ev_buf[1] = payload[1];
                         a650_ev_buf[2] = payload[2];
-                        if (count >= 4u) { a650_ev_buf[3] = payload[3]; n = 4u; } else { n = 3u; }
+                        a650_ev_buf[3] = (count >= 4u) ? payload[3] : 0u;
+                        count = 4u;
+                    } else if (needs_seqno) {
+                        const uint64_t seqno_va = a650_seqno_dummy_va();
+                        if (seqno_va != 0ULL) {
+                            a650_ev_buf[0] = ev6 | (irq_en ? 0x80000000u : 0u);
+                            a650_ev_buf[1] = static_cast<uint32_t>(seqno_va & 0xFFFFFFFFULL);
+                            a650_ev_buf[2] = static_cast<uint32_t>(seqno_va >> 32u);
+                            a650_ev_buf[3] = 0u;
+                            count = 4u;
+                        } else {
+                            opcode = CP_WAIT_FOR_IDLE;
+                            payload = nullptr;
+                            count = 0u;
+                            break;
+                        }
+                    } else {
+                        a650_ev_buf[0] = ev6 | (irq_en ? 0x80000000u : 0u);
+                        count = 1u;
                     }
                     opcode = CP_EVENT_WRITE;
                     payload = a650_ev_buf;
-                    count = n;
                     break;
                 }
                 default:
@@ -463,11 +549,8 @@ public:
                 }
                 break;
             case CP_EVENT_WRITE7:
-                if (count > 0u && payload) {
-                    const uint32_t ev = payload[0] & 0x3Fu;
-                    if (ev == CCU_RESOLVE || ev == CCU_END_RESOLVE_GROUP) {
-                        invalidate_sysmem_fast_chain();
-                    }
+                if (orig_opcode == CP_EVENT_WRITE7 && (orig_ev == CCU_RESOLVE || orig_ev == CCU_END_RESOLVE_GROUP)) {
+                    invalidate_sysmem_fast_chain();
                 }
                 break;
             default:
@@ -541,21 +624,19 @@ public:
                     }
                     break;
                 case CP_EVENT_WRITE7: {
-                    const uint32_t ev = (count > 0u && payload) ? (payload[0] & 0x3Fu) : 0x3Fu;
                     if (__builtin_expect(detail::g_fast_sync_log_active.load(std::memory_order_relaxed) != 0u, 0)) {
-                        const uint32_t ev8 = (count > 0u && payload) ? (payload[0] & 0xFFu) : 0xFFu;
-                        if (ev8 == CACHE_INVALIDATE7 || ev8 == CACHE_FLUSH7) {
+                        if (orig_ev8 == CACHE_INVALIDATE7 || orig_ev8 == CACHE_FLUSH7) {
                             detail::count_fast_sync_inv7(barrier_origin_);
                         }
                     }
-                    if (ev == CCU_RESOLVE) {
+                    if (orig_ev == CCU_RESOLVE) {
                         reset_barrier_state();
                         dirty_domains_ |= exact_dirty_domains_disabled()
                             ? (NM_DIRTY_CCU_COLOR | NM_DIRTY_CCU_DEPTH |
                                NM_DIRTY_BLIT_CACHE | NM_DIRTY_IMAGE_WRITE)
                             : (NM_DIRTY_CCU_COLOR | NM_DIRTY_CCU_DEPTH |
                                NM_DIRTY_BLIT_CACHE);
-                    } else if (ev == LRZ_FLUSH_INVALIDATE || ev == ZPASS_DONE) {
+                    } else if (orig_ev == LRZ_FLUSH_INVALIDATE || orig_ev == ZPASS_DONE) {
                         seg_had_lrz_flush_ = true;
                         barrier_wfi_done_ = false;
                     }
@@ -576,10 +657,8 @@ public:
                     seg_had_lrz_flush_ = false;
                     break;
                 case CP_EVENT_WRITE7:
-                    if (__builtin_expect(detail::g_fast_sync_log_active.load(std::memory_order_relaxed) != 0u, 0) &&
-                        count >= 1u) {
-                        const uint32_t ev8 = payload[0] & 0xFFu;
-                        if (ev8 == CACHE_INVALIDATE7 || ev8 == CACHE_FLUSH7) {
+                    if (__builtin_expect(detail::g_fast_sync_log_active.load(std::memory_order_relaxed) != 0u, 0)) {
+                        if (orig_ev8 == CACHE_INVALIDATE7 || orig_ev8 == CACHE_FLUSH7) {
                             detail::count_fast_sync_inv7(barrier_origin_);
                         }
                     }

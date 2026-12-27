@@ -11466,4 +11466,16 @@ uint32_t nm_pm4_a740_linear_fb_adapt_take(NmPm4LinearFbProbeEntry *out_probes, u
     st.probe_count = 0u;
     return valid_n;
 }
+
+static thread_local uint64_t t_a650_seqno_dummy_va = 0ULL;
+
+void nm_pm4_a650_set_seqno_scratch(uint64_t seqno_dummy_va) {
+    t_a650_seqno_dummy_va = seqno_dummy_va;
+}
 } // extern "C"
+
+namespace nm::pm4 {
+uint64_t a650_seqno_dummy_va() {
+    return t_a650_seqno_dummy_va;
+}
+} // namespace nm::pm4

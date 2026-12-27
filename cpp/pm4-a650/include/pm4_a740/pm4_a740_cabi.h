@@ -246,6 +246,10 @@ void nm_pm4_a740_linear_fb_adapt_arm(const uint64_t *promote_sigs, uint32_t prom
 uint32_t nm_pm4_a740_linear_fb_adapt_take(NmPm4LinearFbProbeEntry *out_probes, uint32_t max_probes,
                                           uint32_t *out_saw_candidate);
 
+/* Adreno 650v2 (A6XX): configure writable 8B-aligned GPU VA sink for PC_CCU_FLUSH_*_TS,
+ * PC_CCU_RESOLVE_TS, and CACHE_FLUSH_TS (CP_EVENT_WRITE count=4 per Mesa freedreno_gpu_event.h). */
+void nm_pm4_a650_set_seqno_scratch(uint64_t seqno_dummy_va);
+
 #ifdef __cplusplus
 }
 #endif
