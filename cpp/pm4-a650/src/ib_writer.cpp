@@ -435,7 +435,7 @@ NmEmitStatus IbWriter::close_current_segment(bool emit_post_barrier, bool is_fin
     }
     if (emit_post_barrier && limits_.emit_ib1_preamble && batch_.segments.back().word_count > 0) {
         batch_.segments.back().flags |= NM_IB_SEG_HAS_POST_BARRIER;
-        if (is_final_segment && !is_a750() && !fast_sync_disabled() && !fast_submit_end_disabled()) {
+        if (is_final_segment && !is_a750() && !is_a650() && !fast_sync_disabled() && !fast_submit_end_disabled()) {
             NmEmitStatus st = emit_a740_submit_end_sync();
             if (st != NM_EMIT_OK) return st;
         } else {
@@ -2362,7 +2362,7 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
     //    CCU_INVALIDATE_DEPTH + CCU_INVALIDATE_COLOR, so skip those 4 redundant packets + first
     //    WFI while keeping LRZ_CACHE_INVALIDATE + SP_UPDATE_CNTL + single WFI!
     const bool fast_prologue =
-        !is_a750() && !present_only_ && !fast_sync_disabled() && !fast_static_init_disabled() &&
+        !is_a750() && !is_a650() && !present_only_ && !fast_sync_disabled() && !fast_static_init_disabled() &&
         (batch_.segments.size() == 1u);
     NmEmitStatus st = NM_EMIT_OK;
     if (!fast_prologue) {
@@ -2410,6 +2410,12 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
         .gfx_bindless = 0x1Fu,
     ));
     if (st != NM_EMIT_OK) return st;
+    if (is_a650()) {
+        st = emit_reg32(A6XX_SP_CS_BINDLESS_INVALIDATE(.dword = 1u));
+        if (st != NM_EMIT_OK) return st;
+        st = emit_reg32(A6XX_SP_GFX_BINDLESS_INVALIDATE(.dword = 1u));
+        if (st != NM_EMIT_OK) return st;
+    }
     st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
     if (st != NM_EMIT_OK) return st;
     if (fast_prologue) {

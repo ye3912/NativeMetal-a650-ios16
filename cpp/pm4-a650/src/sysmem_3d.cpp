@@ -4796,7 +4796,8 @@ NmEmitStatus emit_graphics_bindless_update(IbWriter &writer, uint8_t slot_mask) 
         const char *e = std::getenv("NATIVE_METAL_BINDLESS_UPD_ALL");
         return e && e[0] != '\0' && e[0] != '0';
     }();
-    const uint32_t eff_mask = (sBindlessUpdAll || slot_mask == 0u) ? 0xFFu : static_cast<uint32_t>(slot_mask);
+    const uint32_t eff_mask =
+        (writer.is_a650() || sBindlessUpdAll || slot_mask == 0u) ? 0xFFu : static_cast<uint32_t>(slot_mask);
     return writer.emit_reg32(SP_UPDATE_CNTL(A6XX, .gfx_bindless = ((eff_mask) & 0x1Fu)));
 }
 

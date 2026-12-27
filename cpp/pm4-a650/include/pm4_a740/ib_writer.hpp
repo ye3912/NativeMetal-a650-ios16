@@ -830,7 +830,7 @@ private:
     static constexpr uint32_t kPostBarrierReserveDwordsA750 = 32;
     uint32_t post_barrier_reserve_dwords() const {
         if (!limits_.emit_ib1_preamble) return 0u;
-        return is_a750() ? kPostBarrierReserveDwordsA750 : kPostBarrierReserveDwordsA740;
+        return (is_a750() || is_a650()) ? 44u : kPostBarrierReserveDwordsA740;
     }
     static constexpr uint32_t kIb2AlignDwords = 16; // 64-byte alignment between IB1 & IB2 blocks
     static constexpr uint32_t kIb1PreambleDwordsA740 = 338;
@@ -844,7 +844,7 @@ private:
     }
     [[nodiscard]] uint32_t ib1_preamble_dwords() const {
         if (present_only_) return 15;
-        return is_a750() ? kIb1PreambleDwordsA750 : kIb1PreambleDwordsA740;
+        return (is_a750() || is_a650()) ? kIb1PreambleDwordsA750 : kIb1PreambleDwordsA740;
     }
     NmEmitStatus ensure_budget_slow(uint32_t worst_case_dwords, uint32_t new_bo_refs,
                                     uint32_t new_relocs, uint32_t segment_kind_flag,

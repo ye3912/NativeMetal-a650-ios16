@@ -368,6 +368,21 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
         std::free(ctx);
         return NM_AIR_ERR_IR3_COMPILE_FAILED;
     }
+    if (opts.storage_16bit && !ctx->dev_info.props.has_isam_v) {
+        // Adreno 650v2 (a6xx_gen3): storage_16bit=true, has_isam_v=false.
+        // NativeMetal packs a single FMT6_16_UINT descriptor per SSBO (matching A740/A750).
+        // Without isam.v, plain isam.1d (u32)(x) fetches one 16-bit half-word at byte idx*2
+        // zero-extended to u32 instead of a 32-bit dword at idx*4 (Mesa tu_descriptor_set.cc:94-174
+        // & tu_shader.cc:1859). Disabling has_isam_ssbo routes SSBO loads through vectorized
+        // ldib.b.untyped.1d.{u16,u32}.{1..4}, which reads full 16/32-bit elements cleanly
+        // from the single FMT6_16_UINT descriptor (and eliminates 4x scalarization).
+        ctx->ir3->has_isam_ssbo = false;
+        ctx->ir3_safe->has_isam_ssbo = false;
+        if (ctx->ir3_gfx) ctx->ir3_gfx->has_isam_ssbo = false;
+        if (ctx->ir3_gfx_safe) ctx->ir3_gfx_safe->has_isam_ssbo = false;
+        ctx->ir3_nosalu->has_isam_ssbo = false;
+        ctx->ir3_nosalu_safe->has_isam_ssbo = false;
+    }
     if (ctx->ir3->gen >= 7) {
         // Adreno 750 (0x43051401) selective hardware hazard workaround:
         // Mesa's native Gen7 delay_slots (non_alu=5, cat3_src2_read=1) only corrupts
@@ -708,7 +723,7 @@ const char *nm_air_compiler_revision_for_chip(uint32_t chip_id) {
         static const std::string sA650Rev = []() {
             std::string r = nm_air_compiler_revision();
             const size_t p = r.find("-a750r3");
-            if (p != std::string::npos) r.replace(p, 7, "-a650r1");
+            if (p != std::string::npos) r.replace(p, 7, "-a650r2");
             return r;
         }();
         return sA650Rev.c_str();
