@@ -7,17 +7,17 @@
 #include <stdlib.h>
 #include <string_view>
 
-// WindowServer can request BGRA10_XR even when extended XR formats are
-// not advertised. FP16 is a private rendering convention, not the memory
-// representation of a generic XR10 texture or an Apple compression codec.
+// WindowServer (macOS) and backboardd (iOS) can request XR10 formats even when
+// extended XR formats are not advertised. FP16 is a private rendering
+// convention, not the memory representation of a generic XR10 texture or an
+// Apple compression codec.
 namespace nm_v2_xr10 {
 
 constexpr bool windowServer(const char *program) {
 #if TARGET_OS_OSX
     return program && std::string_view(program) == "WindowServer";
 #else
-    (void)program;
-    return false;
+    return program && std::string_view(program) == "backboardd";
 #endif
 }
 
@@ -27,7 +27,19 @@ inline bool currentProcess() {
 }
 
 constexpr bool usesFP16(MTLPixelFormat format, bool compositor = currentProcess()) {
-    return compositor && format == MTLPixelFormatBGRA10_XR;
+    if (!compositor) return false;
+#if TARGET_OS_OSX
+    return format == MTLPixelFormatBGRA10_XR;
+#else
+    // iOS 16 (20H392) QuartzCore in backboardd unconditionally compiles render
+    // pipelines such as display_overdrive_lut_gen_lph against
+    // RGB10A8_2P_XR10_sRGB (551) even when supportsExtendedXR10Formats is NO
+    // and /product/artwork-display-gamut is sRGB. Alias private/public XR10
+    // codes (550..555) strictly for backboardd without exposing them in
+    // nm_v2_map_mtl_pixel_format or raw IOSurface imports.
+    const uint64_t raw = static_cast<uint64_t>(format);
+    return raw >= 550ULL && raw <= 555ULL;
+#endif
 }
 
 constexpr bool private2D(MTLStorageMode storage, MTLTextureType type) {
