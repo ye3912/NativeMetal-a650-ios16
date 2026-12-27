@@ -15,7 +15,7 @@ concurrency:
 jobs:
   build-bundle:
     name: NativeAdrenoMetal.bundle (arm64-apple-ios16.0 / A650v2)
-    runs-on: macos-26
+    runs-on: macos-15
     timeout-minutes: 40
     steps:
       - name: Checkout NativeMetal (a650-ios16)
