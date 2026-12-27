@@ -1,0 +1,88 @@
+name: build-ios16-a650
+
+on:
+  push:
+    branches: [a650-ios16]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-ios16-a650-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-bundle:
+    name: NativeAdrenoMetal.bundle (arm64-apple-ios16.0 / A650v2)
+    runs-on: macos-26
+    timeout-minutes: 40
+    steps:
+      - name: Checkout NativeMetal (a650-ios16)
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Meson/Ninja/Mako/PyYAML
+        run: |
+          python3 -m pip install --upgrade pip meson ninja mako pyyaml
+          meson --version
+          ninja --version
+
+      - name: Setup Rust stable with aarch64-apple-ios
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Cache Mesa 85fda iOS 16 build
+        id: mesa-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ runner.temp }}/mesa-build
+          key: mesa-85fda3b36405-ios16-arm64-${{ runner.os }}-v1
+
+      - name: Fetch pinned Mesa 85fda3b36405
+        run: |
+          MESA_PIN=85fda3b36405bcaea8bffc64aa4f2651dc90770d
+          MESA_DIR="${{ runner.temp }}/mesa"
+          mkdir -p "$MESA_DIR"
+          cd "$MESA_DIR"
+          git init -q
+          if ! git fetch --depth 1 https://gitlab.freedesktop.org/mesa/mesa.git "$MESA_PIN"; then
+            git fetch --depth 1 https://github.com/mesa3d/mesa.git "$MESA_PIN"
+          fi
+          git checkout --detach FETCH_HEAD
+          git rev-parse HEAD
+
+      - name: Show Xcode & SDK info
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          xcrun --sdk iphoneos --show-sdk-path
+
+      - name: Build & 4K-sign NativeAdrenoMetal.bundle
+        run: |
+          python3 tools/build_ios16_a650_bundle.py \
+            --mesa-src "${{ runner.temp }}/mesa" \
+            --mesa-build "${{ runner.temp }}/mesa-build" \
+            --out "${{ runner.temp }}/out" \
+            --cargo-target-dir "${{ github.workspace }}/target"
+
+      - name: Upload bundle & metadata artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: NativeAdrenoMetal-a650-ios16
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/out/NativeAdrenoMetal.bundle
+            ${{ runner.temp }}/out/trust.json
+            ${{ runner.temp }}/out/otool.txt
+            ${{ runner.temp }}/out/codesign.txt
+            ${{ runner.temp }}/out/NativeAdrenoMetal.dSYM
