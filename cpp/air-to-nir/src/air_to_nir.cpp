@@ -5204,6 +5204,31 @@ private:
         }
         if (res_tid < cur_mod_->types.size() && cur_mod_->types[res_tid].kind == TypeKind::Pointer &&
             !is_simdgroup_event_ptr_type(res_tid)) {
+            const uint32_t res_elem_tid = cur_mod_->types[res_tid].elem_type;
+            const bool is_sampler_ptr_load =
+                res_elem_tid < cur_mod_->types.size() &&
+                cur_mod_->types[res_elem_tid].kind == TypeKind::Opaque &&
+                cur_mod_->types[res_elem_tid].name.find("sampler") != std::string::npos;
+            if (is_sampler_ptr_load &&
+                (ptr.kind == PtrKind::Sampler || ptr.kind == PtrKind::InlineSampler)) {
+                out.is_ptr = true;
+                out.ptr = ptr;
+                out.ptr.byte_offset = nir_imm_int(&b_, 0);
+                return true;
+            }
+            if (is_sampler_ptr_load && ptr.kind == PtrKind::ConstGlobalData && ptr.local_var) {
+                auto sit = const_global_shadow_.find(ptr.local_var);
+                bool all_zero = (sit != const_global_shadow_.end());
+                if (all_zero) {
+                    for (uint32_t w : sit->second) {
+                        if (w != 0u) { all_zero = false; break; }
+                    }
+                }
+                if (all_zero) {
+                    out = make_zero_val(res_tid);
+                    return true;
+                }
+            }
             if (ptr.kind == PtrKind::BufferArray) {
                 nir_def *off = ptr.byte_offset ? ptr.byte_offset : nir_imm_int(&b_, 0);
                 const uint32_t ptid = cur_mod_->types[res_tid].elem_type;
