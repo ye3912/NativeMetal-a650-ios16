@@ -77,6 +77,22 @@ def build_mesa_ios16(mesa_src: Path, mesa_build: Path, sdk: str) -> None:
         print("Reusing existing Mesa iOS 16 build:", mesa_build, flush=True)
         return
 
+    # Force full libnir.a even when no gallium/vulkan driver is enabled on Darwin
+    # (otherwise meson sets with_gfx_compute=false and compiles only nir_stub.c).
+    nir_meson = mesa_src / "src/compiler/nir/meson.build"
+    nir_txt = nir_meson.read_text(encoding="utf-8")
+    if "with_nir_headers_only = false # ios16-a650" not in nir_txt:
+        assert "files_libnir = []" in nir_txt, "files_libnir = [] anchor missing"
+        nir_meson.write_text(
+            nir_txt.replace(
+                "files_libnir = []",
+                "with_nir_headers_only = false # ios16-a650\nfiles_libnir = []",
+                1,
+            ),
+            encoding="utf-8",
+        )
+        print("Patched Mesa src/compiler/nir/meson.build: with_nir_headers_only = false", flush=True)
+
     find_tool = lambda t: out_str(["xcrun", "--sdk", "iphoneos", "--find", t])
     flags = [
         "-target", "arm64-apple-ios16.0",
