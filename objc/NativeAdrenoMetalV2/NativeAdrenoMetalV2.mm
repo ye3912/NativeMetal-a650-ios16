@@ -16,6 +16,15 @@
 #define NM_V2_HAS_RESIDENCY_SET 1
 #endif
 #endif
+#if (defined(TARGET_OS_IOS) && TARGET_OS_IOS && defined(__IPHONE_OS_VERSION_MAX_ALLOWED) && __IPHONE_OS_VERSION_MAX_ALLOWED < 260000)
+#define NM_V2_HAS_IOS26_METAL_TYPES 0
+typedef NSInteger MTLBufferSparseTier;
+static constexpr MTLBufferSparseTier MTLBufferSparseTierNone = 0;
+typedef NSInteger MTLTextureSparseTier;
+static constexpr MTLTextureSparseTier MTLTextureSparseTierNone = 0;
+#else
+#define NM_V2_HAS_IOS26_METAL_TYPES 1
+#endif
 #if __has_include(<IOSurface/IOSurface.h>)
 #import <IOSurface/IOSurface.h>
 #else
@@ -11737,7 +11746,11 @@ static BOOL nm_v2_struct_has_indirect_resource(MTLStructType *st, uint32_t depth
 - (NSData *)pluginReturnData { return _pluginReturnData; }
 @end
 
+#if NM_V2_HAS_IOS26_METAL_TYPES
 @interface NMV2FunctionReflection : MTLFunctionReflection {
+#else
+@interface NMV2FunctionReflection : NSObject {
+#endif
 @public
     NSArray<NMV2Argument *> *_bindings;
 }
