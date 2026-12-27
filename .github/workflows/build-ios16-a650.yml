@@ -14,9 +14,13 @@ concurrency:
 
 jobs:
   build-bundle:
-    name: NativeAdrenoMetal.bundle (arm64-apple-ios16.0 / A650v2)
-    runs-on: macos-15
-    timeout-minutes: 40
+    name: NativeAdrenoMetal.bundle (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15-intel, macos-15, macos-26]
     steps:
       - name: Checkout NativeMetal (a650-ios16)
         uses: actions/checkout@v4
@@ -81,7 +85,7 @@ jobs:
       - name: Upload bundle & metadata artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: NativeAdrenoMetal-a650-ios16
+          name: NativeAdrenoMetal-a650-ios16-${{ matrix.runner }}
           if-no-files-found: error
           path: |
             ${{ runner.temp }}/out/NativeAdrenoMetal.bundle
