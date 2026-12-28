@@ -2137,7 +2137,7 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
     static const char *const s_dbg_ir3 = std::getenv("NM_DBG_DUMP_IR3");
     const bool dbg_dump_ir3 = (s_dbg_ir3 && s_dbg_ir3[0] != '\0' && req->function_name && std::strstr(req->function_name, s_dbg_ir3) != nullptr);
     lopts.capture_disasm = ((req->flags & NM_AIR_FLAG_CAPTURE_DISASM) != 0) || dbg_dump_ir3;
-    lopts.capture_nir = (req->flags & NM_AIR_FLAG_CAPTURE_NIR) != 0;
+    lopts.capture_nir = ((req->flags & NM_AIR_FLAG_CAPTURE_NIR) != 0) || dbg_dump_ir3;
     lopts.raster_sample_count = lopts.single_sample
         ? 1u
         : ((req->flags & NM_AIR_FLAG_RASTER_SAMPLES_4)
@@ -2740,6 +2740,137 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
     std::memcpy(out_shader->ir3_bytes, res.ir3_bytes.data(), res.ir3_bytes.size());
     out_shader->ir3_byte_count = res.ir3_bytes.size();
 
+    if (dbg_dump_ir3) {
+        std::fprintf(stderr, "[NM-V2 air] BEGIN %s dl='%s' types=%zu inputs=%zu bindings=%zu\n",
+                     (req->function_name ? req->function_name : ""),
+                     mod.data_layout.c_str(), mod.types.size(), entry->inputs.size(), res.meta.bindings.size());
+        for (const auto &am : entry->inputs) {
+            std::fprintf(stderr, "[NM-V2 air] ARG i=%u k=%u loc=%u as=%u bsz=%u tsz=%u tal=%u sti=%u name='%s' ty='%s'\n",
+                         am.arg_index, (unsigned)am.kind, am.location_index, am.address_space,
+                         am.buffer_size, am.type_size, am.type_align, am.struct_type_info_md_id,
+                         am.arg_name.c_str(), am.type_name.c_str());
+        }
+        for (const auto &b : res.meta.bindings) {
+            std::fprintf(stderr, "[NM-V2 air] BIND k=%u mi=%u set=%u slot=%u as=%u tsz=%u bsz=%u '%s'\n",
+                         b.kind, b.metal_index, b.desc_set, b.desc_slot, b.address_space,
+                         b.type_size, b.buffer_size, b.name);
+        }
+        const nm::air::AirFunction *afn = mod.lookup_function(entry->func_val_id);
+        auto dump_md = [&](auto &&self, uint32_t md_id, int depth, int &budget) -> void {
+            if (md_id == 0u || md_id > mod.metadata.size() || depth > 4 || budget <= 0) return;
+            const auto &m = mod.metadata[md_id - 1u];
+            if (m.kind != nm::air::MdKind::Node) return;
+            std::string line = "[NM-V2 air] MD" + std::to_string(depth) + " #" + std::to_string(md_id) + ":";
+            for (size_t k = 0; k < m.operands.size() && line.size() < 175u; ++k) {
+                uint32_t om = m.operands[k];
+                if (om == 0u || om > mod.metadata.size()) { line += " null"; continue; }
+                const auto &c = mod.metadata[om - 1u];
+                if (c.kind == nm::air::MdKind::String) line += " '" + c.str + "'";
+                else if (c.kind == nm::air::MdKind::Value) {
+                    const auto *kc = mod.lookup_constant(afn, c.val_id);
+                    if (kc && kc->kind == nm::air::ValueKind::ConstInt) line += " i=" + std::to_string(kc->int_val);
+                    else line += " v=" + std::to_string(c.val_id);
+                } else if (c.kind == nm::air::MdKind::Node) line += " !" + std::to_string(om);
+            }
+            std::fprintf(stderr, "%s\n", line.c_str());
+            --budget;
+            for (uint32_t om : m.operands) {
+                if (om > 0u && om <= mod.metadata.size() && mod.metadata[om - 1u].kind == nm::air::MdKind::Node) {
+                    self(self, om, depth + 1, budget);
+                }
+            }
+        };
+        int md_budget = 40;
+        for (const auto &am : entry->inputs) {
+            if (am.struct_type_info_md_id != 0u) dump_md(dump_md, am.struct_type_info_md_id, 0, md_budget);
+        }
+        std::vector<uint8_t> dumped_t(mod.types.size(), 0u);
+        auto dump_ty = [&](auto &&self, uint32_t tid, int depth, int &budget) -> void {
+            if (tid >= mod.types.size() || dumped_t[tid] || depth > 5 || budget <= 0) return;
+            dumped_t[tid] = 1u;
+            const auto &t = mod.types[tid];
+            if (t.kind == nm::air::TypeKind::Struct) {
+                std::string fs;
+                for (size_t fi = 0; fi < t.fields.size() && fs.size() < 120u; ++fi) {
+                    if (fi) fs += ",";
+                    fs += "t" + std::to_string(t.fields[fi]) + "@" + std::to_string(mod.struct_field_offset(tid, (uint32_t)fi));
+                }
+                std::fprintf(stderr, "[NM-V2 air] T%u Struct pk=%d sz=%u al=%u nm='%s' [%s]\n",
+                             tid, (int)t.is_packed, mod.type_size_bytes(tid), mod.type_align_bytes(tid),
+                             t.name.c_str(), fs.c_str());
+                --budget;
+                for (uint32_t fid : t.fields) self(self, fid, depth + 1, budget);
+            } else if (t.kind == nm::air::TypeKind::Array || t.kind == nm::air::TypeKind::Vector) {
+                std::fprintf(stderr, "[NM-V2 air] T%u %s n=%llu e=t%u sz=%u al=%u\n",
+                             tid, (t.kind == nm::air::TypeKind::Array ? "Arr" : "Vec"),
+                             (unsigned long long)t.count, t.elem_type,
+                             mod.type_size_bytes(tid), mod.type_align_bytes(tid));
+                --budget;
+                self(self, t.elem_type, depth + 1, budget);
+            } else if (t.kind == nm::air::TypeKind::Pointer) {
+                std::fprintf(stderr, "[NM-V2 air] T%u Ptr as=%u op=%d e=t%u\n",
+                             tid, t.addr_space, (int)t.is_opaque_ptr, t.elem_type);
+                --budget;
+                if (!t.is_opaque_ptr) self(self, t.elem_type, depth + 1, budget);
+            } else {
+                std::fprintf(stderr, "[NM-V2 air] T%u k=%u bw=%u sz=%u al=%u\n",
+                             tid, (unsigned)t.kind, t.bit_width,
+                             mod.type_size_bytes(tid), mod.type_align_bytes(tid));
+                --budget;
+            }
+        };
+        if (afn) {
+            int t_budget = 60;
+            for (size_t ai = 0; ai < afn->arg_type_ids.size(); ++ai) {
+                std::fprintf(stderr, "[NM-V2 air] FNARG %zu vid=%u t%u\n",
+                             ai, (ai < afn->arg_value_ids.size() ? afn->arg_value_ids[ai] : 0u), afn->arg_type_ids[ai]);
+                dump_ty(dump_ty, afn->arg_type_ids[ai], 0, t_budget);
+            }
+            int i_budget = 60;
+            for (const auto &bb : afn->blocks) {
+                for (const auto &ins : bb.insts) {
+                    if (i_budget <= 0) break;
+                    if (ins.kind == nm::air::InstKind::Gep || ins.kind == nm::air::InstKind::Load || ins.kind == nm::air::InstKind::Cast) {
+                        std::string ops;
+                        for (size_t oi = 0; oi < ins.operands.size(); ++oi) {
+                            if (oi) ops += ",";
+                            uint32_t ov = ins.operands[oi];
+                            const auto *kc = mod.lookup_constant(afn, ov);
+                            if (kc && kc->kind == nm::air::ValueKind::ConstInt) ops += "i" + std::to_string(kc->int_val);
+                            else ops += "v" + std::to_string(ov);
+                        }
+                        const char *kn = (ins.kind == nm::air::InstKind::Gep ? "GEP" : (ins.kind == nm::air::InstKind::Load ? "LD" : "CST"));
+                        std::fprintf(stderr, "[NM-V2 air] %s bb=%u v%u t%u aux=t%u al=%u op=%u [%s]\n",
+                                     kn, bb.index, ins.value_id, ins.type_id, ins.aux_type_id,
+                                     ins.alignment, ins.opcode, ops.c_str());
+                        if (ins.aux_type_id != 0u) dump_ty(dump_ty, ins.aux_type_id, 0, t_budget);
+                        dump_ty(dump_ty, ins.type_id, 0, t_budget);
+                        --i_budget;
+                    }
+                }
+            }
+        }
+        std::fprintf(stderr, "[NM-V2 air] END %s\n", (req->function_name ? req->function_name : ""));
+        if (!res.nir_text.empty()) {
+            std::fprintf(stderr, "[NM-V2 nir] BEGIN %s\n", (req->function_name ? req->function_name : ""));
+            uint32_t nln = 0u;
+            size_t np = 0u;
+            while (np < res.nir_text.size() && nln < 180u) {
+                size_t nl = res.nir_text.find('\n', np);
+                if (nl == std::string::npos) nl = res.nir_text.size();
+                std::string ln = res.nir_text.substr(np, nl - np);
+                if (!ln.empty() && ln.back() == '\r') ln.pop_back();
+                if (!ln.empty()) {
+                    if (ln.size() > 185u) ln.resize(185u);
+                    std::fprintf(stderr, "[NM-V2 nir] %s\n", ln.c_str());
+                    ++nln;
+                }
+                np = nl + 1u;
+            }
+            std::fprintf(stderr, "[NM-V2 nir] END %s lines=%u\n", (req->function_name ? req->function_name : ""), nln);
+        }
+        std::fflush(stderr);
+    }
     if (dbg_dump_ir3 && !res.disasm_text.empty()) {
         std::fprintf(stderr, "[NM-V2 ir3] BEGIN %s bytes=%zu\n", (req->function_name ? req->function_name : ""), res.ir3_bytes.size());
         uint32_t ln_n = 0u;
