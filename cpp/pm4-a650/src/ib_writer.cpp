@@ -212,6 +212,7 @@ void IbWriter::reset_scratch(uint32_t chip_id, uint32_t max_dwords) {
     segment_open_ = false;
     hw_3d_init_emitted_ = false;
     ccu_cntl_emitted_ = false;
+    a650_ccu_mode_ = -1;
     sysmem_mrt_dirty_mask_ = 0xFFu;
     sysmem_fast_chain_ = false;
     sysmem_fast_gras_sc_ = 0u;
@@ -304,6 +305,7 @@ NmEmitStatus IbWriter::open_segment(bool is_continuation) {
     segment_open_ = true;
     hw_3d_init_emitted_ = false;
     ccu_cntl_emitted_ = false;
+    a650_ccu_mode_ = -1;
     sysmem_mrt_dirty_mask_ = 0xFFu;
     sysmem_fast_chain_ = false;
     sysmem_fast_gras_sc_ = 0u;
@@ -2463,6 +2465,7 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
         if (st != NM_EMIT_OK) return st;
     }
     mark_ccu_cntl_emitted();
+    set_a650_ccu_mode(0);
 
     // Adreno 650v2 (0x06050002): TPL1_BICUBIC_WEIGHTS_TABLE (0xb608..0xb60f) is in KMD
     // CP_PROTECT_REG nordwr; Mesa tu_cmd_buffer.cc only writes it on CHIP == A7XX.

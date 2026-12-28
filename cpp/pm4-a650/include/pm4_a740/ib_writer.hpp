@@ -802,6 +802,8 @@ public:
     [[nodiscard]] bool hw_3d_init_emitted() const { return hw_3d_init_emitted_; }
     [[nodiscard]] bool ccu_cntl_emitted() const { return ccu_cntl_emitted_; }
     void mark_ccu_cntl_emitted() { ccu_cntl_emitted_ = true; }
+    [[nodiscard]] int8_t a650_ccu_mode() const { return a650_ccu_mode_; }
+    void set_a650_ccu_mode(int8_t mode) { a650_ccu_mode_ = mode; }
     [[nodiscard]] uint8_t sysmem_mrt_dirty_mask() const { return sysmem_mrt_dirty_mask_; }
     void set_sysmem_mrt_dirty_mask(uint8_t mask) { sysmem_mrt_dirty_mask_ = mask; }
     void reset_sysmem_mrt_dirty_mask() { sysmem_mrt_dirty_mask_ = 0xFFu; }
@@ -929,6 +931,7 @@ private:
     bool segment_open_ = false;
     bool hw_3d_init_emitted_ = false;
     bool ccu_cntl_emitted_ = false;
+    int8_t a650_ccu_mode_ = -1; // -1=unknown, 0=sysmem, 1=gmem
     uint8_t sysmem_mrt_dirty_mask_ = 0xFFu;
     bool sysmem_fast_chain_ = false;
     uint8_t a650_rb_flag_mrts_ = 0u;

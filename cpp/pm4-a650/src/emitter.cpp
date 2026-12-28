@@ -1776,6 +1776,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
     PassOqState cur_pass_oq{};
     PassInnerState cur_pass_state{};
     bool gmem_ccu_active = false;
+    bool a650_ccu_just_cleaned = false;
     uint64_t batch_gmem_emitted = 0ULL;
     uint64_t batch_sysmem_emitted = 0ULL;
     uint64_t batch_a740_high_tile_demoted = 0ULL;
@@ -3646,6 +3647,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
         g_pm4_last_ci = ci;
         g_pm4_last_op = cmd.opcode;
         g_pm4_last_tag = "cmd";
+        if (cmd.opcode != NM_CMD_BEGIN_PASS) {
+            a650_ccu_just_cleaned = false;
+        }
         if (gmem_ccu_active && cmd.opcode != NM_CMD_BEGIN_PASS) {
             st = ensure_sysmem_ccu_mode();
             if (st != NM_EMIT_OK) return st;
@@ -6582,9 +6586,16 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             // Setting it globally on GMEM FB-fetch passes serializes overlapping triangles
                             // across every tile (+138 ms on WLE 6-MRT G-buffer, +12 ms on transparents).
                             const bool gmem_fb_order = raster_order_feedback;
+                            const bool a650_skip_clean =
+                                writer.is_a650() && a650_ccu_just_cleaned && !gmem_ccu_active &&
+                                !gmem_hoisted_wait_fence && writer.a650_ccu_mode() == 0 &&
+                                ((writer.dirty_domains() &
+                                  (IbWriter::NM_DIRTY_CCU_COLOR | IbWriter::NM_DIRTY_CCU_DEPTH |
+                                   IbWriter::NM_DIRTY_BLIT_CACHE)) == 0u);
+                            a650_ccu_just_cleaned = false;
                             st = writer.is_a650()
                                 ? emit_gmem_a650_pass_preamble(writer, rp, plan, gmem_fb_order, gmem_ccu_active,
-                                                               sep_stencil_ptr)
+                                                               sep_stencil_ptr, a650_skip_clean)
                                 : emit_gmem_pass_preamble(writer, rp, plan, gmem_fb_order, gmem_ccu_active,
                                                           sep_stencil_ptr, cb_pass);
                             if (st != NM_EMIT_OK) return st;
@@ -7327,6 +7338,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                                       static_cast<uint32_t>(cur_pass_oq.slots.size()));
                                 if (st != NM_EMIT_OK) return st;
                             }
+                            a650_ccu_just_cleaned = writer.is_a650() && !gmem_has_oq;
                             gmem_ccu_active = false;
                             (void)gmem_hoisted_signal_fence;
                             st = writer.end_pass(pass_id);
@@ -7505,6 +7517,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         }
                     }
                     if (need_msaa_gmem_clear_prepass) {
+                        a650_ccu_just_cleaned = false;
                         const NmRenderPassAttachmentDesc *pre_sep_ptr =
                             pre_plan.has_sep_stencil ? &pre_plan.sep_stencil : nullptr;
                         st = writer.ensure_a740_3d_static_init();
@@ -7572,6 +7585,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             }
                         }
                     }
+                    a650_ccu_just_cleaned = false;
                     st = emit_sysmem_render_pass_begin_mrt(writer, rp, resolve_colors, resolve_mask,
                                                            raster_order_feedback, sep_stencil_ptr,
                                                            sys_has_draws);

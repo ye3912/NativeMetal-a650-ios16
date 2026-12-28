@@ -1072,9 +1072,16 @@ NmEmitStatus nm_a650_plan_gmem_tiles(const NmRenderPassBeginPayload *rp,
 
 namespace nm::pm4 {
 
-NmEmitStatus emit_a650_ccu_transition(IbWriter &writer, bool to_gmem, bool force_clean_and_inv) {
+NmEmitStatus emit_a650_ccu_transition(IbWriter &writer, bool to_gmem, bool force_clean_and_inv,
+                                      bool already_idle) {
     /* Exact Mesa tu_emit_cache_flush_ccu<A6XX> (tu_cmd_buffer.cc:676-737):
-     * A6XX RB_CCU_CNTL (0x8e07) is non-pipelined -> MUST clean + inv + WFI before PKT4 write! */
+     * A6XX RB_CCU_CNTL (0x8e07) is non-pipelined -> MUST clean + inv + WFI before PKT4 write
+     * when transitioning modes; skip redundant WFI/PKT4 when mode is already active. */
+    const int8_t target = to_gmem ? 1 : 0;
+    const bool mode_changed = (writer.a650_ccu_mode() != target);
+    if (!force_clean_and_inv && !mode_changed) {
+        return NM_EMIT_OK;
+    }
     NmEmitStatus st = NM_EMIT_OK;
     if (force_clean_and_inv) {
         st = emit_a6_event(writer, PC_CCU_FLUSH_COLOR_TS, true);
@@ -1092,22 +1099,26 @@ NmEmitStatus emit_a650_ccu_transition(IbWriter &writer, bool to_gmem, bool force
         st = emit_a6_event(writer, PC_CCU_INVALIDATE_DEPTH, false);
         if (st != NM_EMIT_OK) return st;
     }
-    st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
-    if (st != NM_EMIT_OK) return st;
-
-    const auto ccu_cntl = RB_CCU_CNTL(
-        A6XX,
-        .gmem_fast_clear_disable = false,
-        .concurrent_resolve = false,
-        .depth_offset_hi = 0u,
-        .color_offset_hi = 0u,
-        .depth_cache_size = CCU_CACHE_SIZE_FULL,
-        .depth_offset = 0u,
-        .color_cache_size = to_gmem ? CCU_CACHE_SIZE_QUARTER : CCU_CACHE_SIZE_FULL,
-        .color_offset = to_gmem ? NM_A650_GMEM_COLOR_CCU_OFFSET : NM_A650_SYSMEM_COLOR_CCU_OFFSET,
-    );
-    st = writer.emit_reg32(ccu_cntl);
-    if (st != NM_EMIT_OK) return st;
+    if (mode_changed) {
+        if (!already_idle) {
+            st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+            if (st != NM_EMIT_OK) return st;
+        }
+        const auto ccu_cntl = RB_CCU_CNTL(
+            A6XX,
+            .gmem_fast_clear_disable = false,
+            .concurrent_resolve = false,
+            .depth_offset_hi = 0u,
+            .color_offset_hi = 0u,
+            .depth_cache_size = CCU_CACHE_SIZE_FULL,
+            .depth_offset = 0u,
+            .color_cache_size = to_gmem ? CCU_CACHE_SIZE_QUARTER : CCU_CACHE_SIZE_FULL,
+            .color_offset = to_gmem ? NM_A650_GMEM_COLOR_CCU_OFFSET : NM_A650_SYSMEM_COLOR_CCU_OFFSET,
+        );
+        st = writer.emit_reg32(ccu_cntl);
+        if (st != NM_EMIT_OK) return st;
+        writer.set_a650_ccu_mode(target);
+    }
     if (!writer.ccu_cntl_emitted()) {
         writer.mark_ccu_cntl_emitted();
     }
@@ -1119,13 +1130,14 @@ NmEmitStatus emit_gmem_a650_pass_preamble(IbWriter &writer,
                                           const NmA740GmemTilePlan &plan,
                                           bool raster_order_feedback,
                                           bool skip_ccu_setup,
-                                          const NmRenderPassAttachmentDesc *sep_stencil) {
+                                          const NmRenderPassAttachmentDesc *sep_stencil,
+                                          bool skip_clean_and_inv) {
     writer.reset_sysmem_mrt_dirty_mask();
     writer.invalidate_sysmem_fast_chain();
     NmEmitStatus st = NM_EMIT_OK;
 
     if (!skip_ccu_setup) {
-        st = emit_a650_ccu_transition(writer, true, true);
+        st = emit_a650_ccu_transition(writer, true, !skip_clean_and_inv, false);
         if (st != NM_EMIT_OK) return st;
     }
 
@@ -1547,9 +1559,7 @@ NmEmitStatus emit_gmem_a650_binning_begin(IbWriter &writer,
     if (st != NM_EMIT_OK) return st;
     st = writer.emit_reg32(A6XX_VSC_PIPE_DATA_DRAW_LENGTH(.dword = vsc.draw_strm_pitch - NM_A740_VSC_PAD_BYTES));
     if (st != NM_EMIT_OK) return st;
-    const uint32_t vsc_0d08_zero = 0u;
-    st = writer.emit_pkt4(0x0d08u, &vsc_0d08_zero, 1u);
-    if (st != NM_EMIT_OK) return st;
+    /* 0x0d08 (VSC_UNKNOWN_0D08) is A7XX-only (Mesa a6xx.xml:1405); omit on A650. */
 
     /* Disable FS during binning pass (Mesa tu_cmd_buffer.cc:1022-1025). */
     st = writer.emit_reg32(A6XX_SP_PS_CNTL_0(.dword = 0u));
@@ -2067,7 +2077,8 @@ NmEmitStatus emit_gmem_a650_pass_epilogue(IbWriter &writer) {
     st = writer.emit_reg32(VPC_SO_OVERRIDE(A6XX, .disable = false));
     if (st != NM_EMIT_OK) return st;
 
-    st = emit_a650_ccu_transition(writer, false, false);
+    /* Line above already ran CP_WAIT_FOR_IDLE after CCU/UCHE invalidate; skip dup WFI. */
+    st = emit_a650_ccu_transition(writer, false, false, true);
     if (st != NM_EMIT_OK) return st;
 
     st = emit_a650_bin_size(writer, 0u, 0u, RENDERING_PASS, BUFFERS_IN_SYSMEM,

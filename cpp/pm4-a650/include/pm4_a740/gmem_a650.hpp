@@ -50,7 +50,8 @@ NmEmitStatus nm_a650_plan_gmem_tiles(const NmRenderPassBeginPayload *rp,
 namespace nm::pm4 {
 
 /* Exact Mesa A6XX CCU transition flush+invalidate+WFI before reprogramming RB_CCU_CNTL (0x8e07). */
-NmEmitStatus emit_a650_ccu_transition(IbWriter &writer, bool to_gmem, bool force_clean_and_inv);
+NmEmitStatus emit_a650_ccu_transition(IbWriter &writer, bool to_gmem, bool force_clean_and_inv,
+                                      bool already_idle = false);
 
 /* Native A6XX GMEM render pass preamble (tu_cmd_buffer.cc:676-737, 3506-3528). */
 NmEmitStatus emit_gmem_a650_pass_preamble(
@@ -59,7 +60,8 @@ NmEmitStatus emit_gmem_a650_pass_preamble(
     const NmA740GmemTilePlan &plan,
     bool raster_order_feedback = false,
     bool skip_ccu_setup = false,
-    const NmRenderPassAttachmentDesc *sep_stencil = nullptr);
+    const NmRenderPassAttachmentDesc *sep_stencil = nullptr,
+    bool skip_clean_and_inv = false);
 
 /* Native A6XX VSC pipe planner (32 pipes max, tile_count grids). */
 bool plan_gmem_a650_vsc_pipes(const NmA740GmemTilePlan &plan,
