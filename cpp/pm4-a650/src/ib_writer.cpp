@@ -1148,6 +1148,16 @@ NmEmitStatus IbWriter::emit_a740_cp_blit_post_sync() {
 }
 
 NmEmitStatus IbWriter::emit_a740_sysmem_pre_color_clear_sync() {
+    // On A650 (a6xx_gen3, no blit_wfi_quirk) in SYSMEM mode, R2D CP_BLIT and 3D share the same
+    // RB_CCU_CNTL Color CCU partition and emit_a740_sysmem_clear_sync runs immediately after clear
+    // (matching Mesa tu_clear_blit.cc:5226-5248). Kill-switch: NM_A650_KEEP_PRE_CLR_SYNC=1.
+    static const bool sA650KeepPreClrSync = []() {
+        const char *e = getenv("NM_A650_KEEP_PRE_CLR_SYNC");
+        return e && e[0] != '\0' && e[0] != '0';
+    }();
+    if (is_a650() && a650_ccu_mode() == 0 && !sA650KeepPreClrSync) {
+        return NM_EMIT_OK;
+    }
     // Because Fast Path B (COLOR_OUTPUT -> COLOR_OUTPUT) can leave dirty 3D CCU Color lines
     // resident across consecutive SYSMEM passes, clean & invalidate CCU Color before an A2D
     // CP_BLIT color clear whenever NM_DIRTY_CCU_COLOR is set so prior 3D CCU lines can never

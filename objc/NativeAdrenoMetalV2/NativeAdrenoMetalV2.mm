@@ -18773,7 +18773,7 @@ static inline BOOL nm_v2_tiled63_mips_enabled(uint32_t chipId) {
         if (e != nullptr && e[0] != '\0') return (strcmp(e, "0") == 0) ? 1 : 0;
         return -1;
     }();
-    return (sEnv >= 0) ? (sEnv != 0 ? YES : NO) : ((chipId == NM_ADRENO750_CHIP_ID) ? YES : NO);
+    return (sEnv >= 0) ? (sEnv != 0 ? YES : NO) : ((chipId == NM_ADRENO750_CHIP_ID || chipId == NM_ADRENO650_CHIP_ID) ? YES : NO);
 }
 
 static inline BOOL nm_v2_multimip_ubwc_enabled(void) {
@@ -42203,12 +42203,14 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
          ((desc.height & (desc.height - 1)) == 0));
     const BOOL isBgra8Fmt = (fmt == NM_FMT_BGRA8_UNORM || fmt == NM_FMT_BGRA8_UNORM_SRGB);
     const uint64_t srRawBytes = (uint64_t)desc.width * (uint64_t)desc.height * (uint64_t)srBpp;
+    const BOOL isA650 = (chipId == NM_ADRENO650_CHIP_ID);
     const BOOL isSharedSrTiled =
-        (isA750 && !sDisableSharedSrTiled && !nm_v2_is_window_server_proc() &&
+        ((isA750 || isA650) && !sDisableSharedSrTiled && !nm_v2_is_window_server_proc() &&
          isCpuAccessibleTex &&
          !isDepthStencil && !isSharedRtUbwc && isSharedSrPot2d && !isBgra8Fmt &&
          ((desc.usage & MTLTextureUsageShaderRead) != 0) &&
          ((desc.usage & MTLTextureUsagePixelFormatView) == 0) &&
+         (!isA650 || (desc.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) == 0) &&
          srRawBytes >= 131072ULL);
     const BOOL isSmallCsOnlyColor =
         !isDepthStencil &&
