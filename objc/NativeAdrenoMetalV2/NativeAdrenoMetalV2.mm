@@ -1627,7 +1627,8 @@ static void nm_v2_diag_logf(const char *fmt, ...) {
     if (n <= 0) return;
 
     char line[1152];
-    const int ln = snprintf(line, sizeof(line), "[NM-V2 pid=%d] %s\n", (int)getpid(), msg);
+    const char *pn = getprogname();
+    const int ln = snprintf(line, sizeof(line), "[NM-V2 %s:%d] %s\n", pn ? pn : "?", (int)getpid(), msg);
     if (ln <= 0) return;
     const size_t len = (size_t)ln < sizeof(line) ? (size_t)ln : (sizeof(line) - 1u);
 
@@ -10838,7 +10839,23 @@ static inline NMV2DeviceState *nm_v2_state(id device) {
 #define NM_V2_XR10_PANEL_LAYOUT nullptr
 #endif
 #ifndef NM_V2_XR10_EVENT
-#define NM_V2_XR10_EVENT(...) ((void)0)
+static inline bool nm_v2_diag_active() {
+    static const bool sOn = []() {
+        const char *e = getenv("NATIVE_METAL_DIAG_LOG");
+        return e && e[0] != '\0';
+    }();
+    return sOn;
+}
+#define NM_V2_XR10_EVENT(dev, ev, fmt, w, h, bpr, extra) do { \
+    if (nm_v2_diag_active()) { \
+        static std::atomic<uint32_t> sXrCnt{0}; \
+        if (sXrCnt.fetch_add(1u, std::memory_order_relaxed) < 64u) { \
+            nm_v2_diag_logf("XR10 ev=%d fmt=%lu %lux%lu bpr=%lu x=0x%llx", \
+                (int)(ev), (unsigned long)(fmt), (unsigned long)(w), (unsigned long)(h), \
+                (unsigned long)(bpr), (unsigned long long)(extra)); \
+        } \
+    } \
+} while (0)
 #endif
 
 static inline NmV2Device *nm_v2_dev_ptr(id device, NMV2BackendBox *box) {
@@ -30795,6 +30812,21 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
         if (cLoadAction == MTLLoadActionClear) {
             const MTLClearColor cc = att.clearColor;
             const uint16_t cFmt = tex->_nmPixelFormat;
+            if (nm_v2_diag_active()) {
+                const bool nonGrey = (((cc.red - cc.green) > 0.04) || ((cc.green - cc.red) > 0.04) ||
+                                      ((cc.green - cc.blue) > 0.04) || ((cc.blue - cc.green) > 0.04));
+                const bool non8 = (cFmt != NM_FMT_BGRA8_UNORM && cFmt != NM_FMT_BGRA8_UNORM_SRGB &&
+                                   cFmt != NM_FMT_RGBA8_UNORM && cFmt != NM_FMT_RGBA8_UNORM_SRGB);
+                if (nonGrey || non8) {
+                    static std::atomic<uint32_t> sClrCnt{0};
+                    if (sClrCnt.fetch_add(1u, std::memory_order_relaxed) < 40u) {
+                        nm_v2_diag_logf("CLR %lux%lu mtl=%lu nm=%u lay=%u rgba=(%.3f,%.3f,%.3f,%.3f)",
+                            (unsigned long)tex->_desc.width, (unsigned long)tex->_desc.height,
+                            (unsigned long)tex->_desc.pixelFormat, (unsigned)cFmt, (unsigned)tex->_layout,
+                            cc.red, cc.green, cc.blue, cc.alpha);
+                    }
+                }
+            }
             dst.clear_value[0] = nm_v2_pack_clear_channel(cFmt, cc.red);
             dst.clear_value[1] = nm_v2_pack_clear_channel(cFmt, cc.green);
             dst.clear_value[2] = nm_v2_pack_clear_channel(cFmt, cc.blue);
@@ -37461,6 +37493,14 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     _blendColor[2] = blue;
     _blendColor[3] = alpha;
     _blendColorDirty = YES;
+    if (nm_v2_diag_active() &&
+        ((red - green) > 0.04f || (green - red) > 0.04f ||
+         (green - blue) > 0.04f || (blue - green) > 0.04f)) {
+        static std::atomic<uint32_t> sBcCnt{0};
+        if (sBcCnt.fetch_add(1u, std::memory_order_relaxed) < 24u) {
+            nm_v2_diag_logf("BC rgba=(%.3f,%.3f,%.3f,%.3f)", red, green, blue, alpha);
+        }
+    }
 }
 
 - (void)setVertexBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
@@ -43113,6 +43153,32 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
                             desc.width, desc.height, planeHeight, planeRelToSurf, bpr, allocSize, planeBytes);
     const uint16_t fmt = bindBiPlanarYCbCr ? ycbcrFmt :
         nm_v2_map_mtl_pixel_format(xr10Panel ? (uint64_t)MTLPixelFormatRGBA16Float : rawMtlFmt);
+    if (nm_v2_diag_active()) {
+        const bool common8 = (rawMtlFmt == 70u || rawMtlFmt == 71u || rawMtlFmt == 80u || rawMtlFmt == 81u);
+        if (!common8 || fmt == NM_FMT_NONE || planeCount > 1 || xr10Panel) {
+            static uint64_t sIosSeen[48];
+            static std::atomic<uint32_t> sIosCnt{0};
+            const uint64_t key = (rawMtlFmt << 36) ^ ((uint64_t)surfFourCC << 4) ^ ((uint64_t)fmt << 1) ^ (uint64_t)planeCount;
+            bool seen = false;
+            const uint32_t curN = sIosCnt.load(std::memory_order_relaxed);
+            for (uint32_t k = 0; k < curN && k < 48u; ++k) {
+                if (sIosSeen[k] == key) { seen = true; break; }
+            }
+            if (!seen) {
+                const uint32_t idx = sIosCnt.fetch_add(1u, std::memory_order_relaxed);
+                if (idx < 48u) {
+                    sIosSeen[idx] = key;
+                    char cc4[5] = {
+                        (char)((surfFourCC >> 24) & 0xFF), (char)((surfFourCC >> 16) & 0xFF),
+                        (char)((surfFourCC >> 8) & 0xFF), (char)(surfFourCC & 0xFF), 0
+                    };
+                    nm_v2_diag_logf("IOS mtl=%lu nm=%u 4cc='%s' pc=%zu pl=%lu %lux%lu bpr=%zu xr=%d",
+                        (unsigned long)rawMtlFmt, (unsigned)fmt, cc4, planeCount, (unsigned long)plane,
+                        (unsigned long)desc.width, (unsigned long)desc.height, bpr, (int)xr10Panel);
+                }
+            }
+        }
+    }
     const uint32_t surfId = IOSurfaceGetID(iosurface);
     const uint64_t fallbackPtr = (surfId == 0u) ? (uint64_t)(uintptr_t)iosurface : 0ULL;
     // v437: Always defer `mach_vm_region_recurse` when `surfId != 0`; both `nm_v2_phys_ranges_overlap`
@@ -47811,6 +47877,24 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         const MTLPixelFormat physical = nm_v2_xr10::usesFP16(ca.pixelFormat)
             ? MTLPixelFormatRGBA16Float : ca.pixelFormat;
         const uint16_t mapped = nm_v2_map_mtl_pixel_format((uint64_t)physical);
+        if (nm_v2_diag_active() && mapped != NM_FMT_NONE) {
+            const uint64_t rfmt = (uint64_t)ca.pixelFormat;
+            const bool nonCommon = (rfmt != 70u && rfmt != 71u && rfmt != 80u && rfmt != 81u && rfmt != 10u && rfmt != 1u);
+            const bool usesBc = ca.isBlendingEnabled && (
+                (ca.sourceRGBBlendFactor >= 11 && ca.sourceRGBBlendFactor <= 14) ||
+                (ca.destinationRGBBlendFactor >= 11 && ca.destinationRGBBlendFactor <= 14));
+            const bool oddMask = (ca.writeMask != MTLColorWriteMaskAll && ca.writeMask != MTLColorWriteMaskNone);
+            if (nonCommon || usesBc || oddMask) {
+                static std::atomic<uint32_t> sPsoDiagCnt{0};
+                if (sPsoDiagCnt.fetch_add(1u, std::memory_order_relaxed) < 60u) {
+                    nm_v2_diag_logf("PSO i=%lu mtl=%lu nm=%u bl=%d s=%lu d=%lu wm=0x%lx fs=%s",
+                        (unsigned long)i, (unsigned long)rfmt, (unsigned)mapped,
+                        (int)ca.isBlendingEnabled, (unsigned long)ca.sourceRGBBlendFactor,
+                        (unsigned long)ca.destinationRGBBlendFactor, (unsigned long)ca.writeMask,
+                        fsFn->_name.UTF8String ?: "");
+                }
+            }
+        }
         if (mapped == NM_FMT_NONE) {
             nm_v2_oslog_err("newRenderPSO -> nil (unsupported color[%lu] mtlFmt=%lu vs=%s fs=%s)",
                             (unsigned long)i, (unsigned long)ca.pixelFormat,
