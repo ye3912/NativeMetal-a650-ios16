@@ -43265,33 +43265,44 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
     if (nm_v2_diag_active()) {
         const bool common8 = (rawMtlFmt == 70u || rawMtlFmt == 71u || rawMtlFmt == 80u || rawMtlFmt == 81u);
         const bool widgetSz = ((desc.width >= 140 && desc.width <= 175 && desc.height >= 140 && desc.height <= 175) ||
-                               (desc.width >= 440 && desc.width <= 530 && desc.height >= 440 && desc.height <= 530));
+                               (desc.width >= 310 && desc.width <= 345 && desc.height >= 140 && desc.height <= 175) ||
+                               (desc.width >= 440 && desc.width <= 530 && desc.height >= 440 && desc.height <= 530) ||
+                               (desc.width >= 960 && desc.width <= 1010 && desc.height >= 440 && desc.height <= 530));
         if (!common8 || fmt == NM_FMT_NONE || planeCount > 1 || xr10Panel || widgetSz) {
-            static uint64_t sIosSeen[48];
+            static uint64_t sIosSeen[64];
             static std::atomic<uint32_t> sIosCnt{0};
-            const uint64_t key = (rawMtlFmt << 36) ^ ((uint64_t)surfFourCC << 4) ^ ((uint64_t)fmt << 1) ^ (uint64_t)planeCount ^ ((uint64_t)desc.width << 20) ^ ((uint64_t)desc.height << 32);
+            const uint32_t sidLog = IOSurfaceGetID(iosurface);
+            const uint64_t key = ((uint64_t)sidLog << 16) ^ ((uint64_t)plane << 12) ^ (rawMtlFmt & 0xFFFu);
             bool seen = false;
             const uint32_t curN = sIosCnt.load(std::memory_order_relaxed);
-            for (uint32_t k = 0; k < curN && k < 48u; ++k) {
+            for (uint32_t k = 0; k < curN && k < 64u; ++k) {
                 if (sIosSeen[k] == key) { seen = true; break; }
             }
             if (!seen) {
                 const uint32_t idx = sIosCnt.fetch_add(1u, std::memory_order_relaxed);
-                if (idx < 48u) {
+                if (idx < 64u) {
                     sIosSeen[idx] = key;
                     char cc4[5] = {
                         (char)((surfFourCC >> 24) & 0xFF), (char)((surfFourCC >> 16) & 0xFF),
                         (char)((surfFourCC >> 8) & 0xFF), (char)(surfFourCC & 0xFF), 0
                     };
-                    uint32_t px0 = 0, px1 = 0;
+                    uint32_t px0 = 0, pxq = 0, pxc = 0;
                     if (IOSurfaceLock(iosurface, kIOSurfaceLockReadOnly, nullptr) == kIOReturnSuccess) {
-                        const uint32_t *bp = (const uint32_t *)IOSurfaceGetBaseAddressOfPlane(iosurface, plane);
-                        if (bp && bpr >= 8) { px0 = bp[0]; px1 = bp[1]; }
+                        const uint8_t *bp = (const uint8_t *)IOSurfaceGetBaseAddressOfPlane(iosurface, plane);
+                        const size_t pw = planeCount > 0 ? IOSurfaceGetWidthOfPlane(iosurface, plane) : IOSurfaceGetWidth(iosurface);
+                        const size_t ph = planeCount > 0 ? IOSurfaceGetHeightOfPlane(iosurface, plane) : IOSurfaceGetHeight(iosurface);
+                        if (bp && bpr >= 16 && ph >= 4) {
+                            px0 = *(const uint32_t *)bp;
+                            const size_t qy = ph / 4u, qx = (pw / 4u) * ((planeCount == 2) ? 1u : 4u);
+                            const size_t cy = ph / 2u, cx = (pw / 2u) * ((planeCount == 2) ? 1u : 4u);
+                            if (qy * bpr + (qx & ~3u) + 4u <= planeBytes) pxq = *(const uint32_t *)(bp + qy * bpr + (qx & ~3u));
+                            if (cy * bpr + (cx & ~3u) + 4u <= planeBytes) pxc = *(const uint32_t *)(bp + cy * bpr + (cx & ~3u));
+                        }
                         IOSurfaceUnlock(iosurface, kIOSurfaceLockReadOnly, nullptr);
                     }
-                    nm_v2_diag_logf("IOS mtl=%lu nm=%u 4cc='%s' pc=%zu %lux%lu bpr=%zu px=%08x/%08x",
-                        (unsigned long)rawMtlFmt, (unsigned)fmt, cc4, planeCount,
-                        (unsigned long)desc.width, (unsigned long)desc.height, bpr, px0, px1);
+                    nm_v2_diag_logf("IOS sid=%u mtl=%lu nm=%u 4cc='%s' pc=%zu %lux%lu bpr=%zu px=%08x/%08x/%08x",
+                        sidLog, (unsigned long)rawMtlFmt, (unsigned)fmt, cc4, planeCount,
+                        (unsigned long)desc.width, (unsigned long)desc.height, bpr, px0, pxq, pxc);
                 }
             }
         }
