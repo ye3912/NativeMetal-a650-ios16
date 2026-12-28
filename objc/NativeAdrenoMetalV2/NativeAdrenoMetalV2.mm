@@ -14073,6 +14073,83 @@ static BOOL nm_v2_dispatch_ycbcr_csc_if_needed(NMV2DeviceState *st,
                 !nm_v2_refresh_ycbcr_raw_shadow_plane(st, tex->_ycbcrCscP1ShadowRoot, curSeed)) {
                 return NO;
             }
+            if (nm_v2_diag_active()) {
+                uint8_t y0[4] = {}, uv0[4] = {};
+                if (IOSurfaceLock(tex->_iosurface, kIOSurfaceLockReadOnly, nullptr) == kIOReturnSuccess) {
+                    const uint8_t *p0 = (const uint8_t *)IOSurfaceGetBaseAddressOfPlane(tex->_iosurface, 0);
+                    const uint8_t *p1 = (const uint8_t *)IOSurfaceGetBaseAddressOfPlane(tex->_iosurface, 1);
+                    if (p0) memcpy(y0, p0, 4);
+                    if (p1) memcpy(uv0, p1, 4);
+                    IOSurfaceUnlock(tex->_iosurface, kIOSurfaceLockReadOnly, nullptr);
+                }
+                static std::atomic<uint32_t> sYcbcrLog{0};
+                if (sYcbcrLog.fetch_add(1u, std::memory_order_relaxed) < 16u) {
+                    nm_v2_diag_logf("YCBCR-IN %ux%u fmt=%u mat=%u fr=%u seed=%u p0b=%u p1b=%u Y=[%02x,%02x,%02x,%02x] UV=[%02x,%02x,%02x,%02x] sh=%d/%d",
+                        w, h, (unsigned)tex->_ycbcrCscFmt, (unsigned)tex->_ycbcrCscMatrix,
+                        (unsigned)tex->_ycbcrCscFullRange, curSeed,
+                        tex->_ycbcrCscPlane0Stride, tex->_ycbcrCscPlane1Stride,
+                        y0[0], y0[1], y0[2], y0[3], uv0[0], uv0[1], uv0[2], uv0[3],
+                        tex->_ycbcrCscP0ShadowRoot ? 1 : 0, tex->_ycbcrCscP1ShadowRoot ? 1 : 0);
+                }
+            }
+            const char *yDbg = getenv("NATIVE_METAL_YCBCR_DBG");
+            if (yDbg && tex->_res.cpu_ptr && strcmp(yDbg, "blue") == 0) {
+                uint32_t *dst32 = (uint32_t *)tex->_res.cpu_ptr;
+                const size_t nWords = ((size_t)dstBpr * (size_t)h) / 4u;
+                for (size_t i = 0; i < nWords; ++i) dst32[i] = 0xFFFF0000u; // opaque blue in BGRA8
+                (void)nm_v2_resource_mark_cpu_written(st->_dev, tex->_res.token_id, tex->_res.token_generation,
+                                                      tex->_res.token_kind, tex->_res.token_flags);
+                tex->_ycbcrCscLastSeed = curSeed;
+                tex->_ycbcrCscValid = YES;
+                if (nm_v2_diag_active()) nm_v2_diag_logf("YCBCR-BLUE %ux%u", w, h);
+                return YES;
+            }
+            if (yDbg && tex->_res.cpu_ptr && strcmp(yDbg, "cpu") == 0 && !isP010) {
+                if (IOSurfaceLock(tex->_iosurface, kIOSurfaceLockReadOnly, nullptr) == kIOReturnSuccess) {
+                    const uint8_t *p0 = (const uint8_t *)IOSurfaceGetBaseAddressOfPlane(tex->_iosurface, 0);
+                    const uint8_t *p1 = (const uint8_t *)IOSurfaceGetBaseAddressOfPlane(tex->_iosurface, 1);
+                    const size_t b0 = IOSurfaceGetBytesPerRowOfPlane(tex->_iosurface, 0);
+                    const size_t b1 = IOSurfaceGetBytesPerRowOfPlane(tex->_iosurface, 1);
+                    if (p0 && p1 && b0 > 0 && b1 > 0) {
+                        uint8_t *dst = (uint8_t *)tex->_res.cpu_ptr;
+                        const bool fr = (tex->_ycbcrCscFullRange != 0u);
+                        for (uint32_t yy = 0; yy < h; ++yy) {
+                            uint8_t *row = dst + (size_t)yy * dstBpr;
+                            const uint8_t *yr = p0 + (size_t)yy * b0;
+                            const uint8_t *uvr = p1 + (size_t)(yy / 2u) * b1;
+                            for (uint32_t xx = 0; xx < w; ++xx) {
+                                float Y = (float)yr[xx];
+                                float Cb = (float)uvr[(xx / 2u) * 2u] - 128.0f;
+                                float Cr = (float)uvr[(xx / 2u) * 2u + 1u] - 128.0f;
+                                if (!fr) { Y = (Y - 16.0f) * 1.164383f; }
+                                float R = Y + 1.402f * Cr;
+                                float G = Y - 0.344136f * Cb - 0.714136f * Cr;
+                                float B = Y + 1.772f * Cb;
+                                if (tex->_ycbcrCscMatrix == 1u) {
+                                    R = Y + 1.5748f * Cr;
+                                    G = Y - 0.1873f * Cb - 0.4681f * Cr;
+                                    B = Y + 1.8556f * Cb;
+                                }
+                                auto cl = [](float v) -> uint8_t { return (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v + 0.5f)); };
+                                row[xx * 4u + 0u] = cl(B);
+                                row[xx * 4u + 1u] = cl(G);
+                                row[xx * 4u + 2u] = cl(R);
+                                row[xx * 4u + 3u] = 255u;
+                            }
+                        }
+                        (void)nm_v2_resource_mark_cpu_written(st->_dev, tex->_res.token_id, tex->_res.token_generation,
+                                                              tex->_res.token_kind, tex->_res.token_flags);
+                        tex->_ycbcrCscLastSeed = curSeed;
+                        tex->_ycbcrCscValid = YES;
+                    }
+                    IOSurfaceUnlock(tex->_iosurface, kIOSurfaceLockReadOnly, nullptr);
+                    if (nm_v2_diag_active() && tex->_res.cpu_ptr) {
+                        const uint32_t *d32 = (const uint32_t *)tex->_res.cpu_ptr;
+                        nm_v2_diag_logf("YCBCR-CPU %ux%u dst0=[%08x,%08x]", w, h, d32[0], d32[1]);
+                    }
+                    if (tex->_ycbcrCscValid) return YES;
+                }
+            }
 
             // Pack bindless desc_set=0: slot0=2-plane YCbCr tex, slot1=linear sampler,
             // slot2=dst BGRA8 SSBO, slot3=params UBO (data at +256).
@@ -14269,6 +14346,14 @@ static BOOL nm_v2_dispatch_ycbcr_csc_if_needed(NMV2DeviceState *st,
             }
             tex->_ycbcrCscLastSeed = curSeed;
             tex->_ycbcrCscValid = YES;
+            if (nm_v2_diag_active() && waitFenceVal != 0ULL && tex->_res.cpu_ptr) {
+                static std::atomic<uint32_t> sYcbcrOutLog{0};
+                if (sYcbcrOutLog.fetch_add(1u, std::memory_order_relaxed) < 8u) {
+                    (void)nm_v2_wait_fence(st->_dev, waitFenceVal, nm_v2_fence_wait_timeout_ns());
+                    const uint32_t *d32 = (const uint32_t *)tex->_res.cpu_ptr;
+                    nm_v2_diag_logf("YCBCR-OUT %ux%u dst=[%08x,%08x,%08x,%08x]", w, h, d32[0], d32[1], d32[2], d32[3]);
+                }
+            }
             needWait = (waitFence && waitFenceVal != 0ULL);
         }
     }
@@ -39185,6 +39270,30 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         const char *e = getenv("NATIVE_METAL_LOG_ALL_SUBMITS");
         return e && e[0] != '\0' && e[0] != '0';
     }();
+    static const bool sDumpFs = []() {
+        const char *e = getenv("NATIVE_METAL_DUMP_FS");
+        return e && e[0] != '\0' && e[0] != '0';
+    }();
+    if (sDumpFs && nm_v2_diag_active() && _pipeline && _pipeline->_fragmentFunction) {
+        static uint64_t sFsSeen[64];
+        static std::atomic<uint32_t> sFsCnt{0};
+        const uint16_t m0f = _pipeline->_mrtExt.mrts[0].pixel_format;
+        const uint64_t fk = ((uint64_t)(uintptr_t)_pipeline->_fragmentFunction) ^ ((uint64_t)m0f << 48) ^ ((uint64_t)_pipeline->_mrtExt.mrts[0].blend_enable << 40);
+        bool seen = false;
+        const uint32_t cur = sFsCnt.load(std::memory_order_relaxed);
+        for (uint32_t k = 0; k < cur && k < 64u; ++k) { if (sFsSeen[k] == fk) { seen = true; break; } }
+        if (!seen) {
+            const uint32_t idx = sFsCnt.fetch_add(1u, std::memory_order_relaxed);
+            if (idx < 64u) {
+                sFsSeen[idx] = fk;
+                nm_v2_diag_logf("FS fmt=%u bl=%u wm=0x%x fs=%s vs=%s",
+                    (unsigned)m0f, (unsigned)_pipeline->_mrtExt.mrts[0].blend_enable,
+                    (unsigned)_pipeline->_mrtExt.mrts[0].color_write_mask,
+                    _pipeline->_fragmentFunction->_name.UTF8String ?: "",
+                    (_pipeline->_vertexFunction && _pipeline->_vertexFunction->_name) ? _pipeline->_vertexFunction->_name.UTF8String : "");
+            }
+        }
+    }
     if (sLogDraws) {
         nm_v2_diag_logf("DRAW-STATE vsVa=0x%llx fsVa=0x%llx vsUbo=0x%x fsUbo=0x%x vsRw=0x%x fsRw=0x%x tier2=%d descSet1=%d",
                         (unsigned long long)_pipeline->_vsRes.gpu_va,
@@ -43155,10 +43264,12 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
         nm_v2_map_mtl_pixel_format(xr10Panel ? (uint64_t)MTLPixelFormatRGBA16Float : rawMtlFmt);
     if (nm_v2_diag_active()) {
         const bool common8 = (rawMtlFmt == 70u || rawMtlFmt == 71u || rawMtlFmt == 80u || rawMtlFmt == 81u);
-        if (!common8 || fmt == NM_FMT_NONE || planeCount > 1 || xr10Panel) {
+        const bool widgetSz = ((desc.width >= 140 && desc.width <= 175 && desc.height >= 140 && desc.height <= 175) ||
+                               (desc.width >= 440 && desc.width <= 530 && desc.height >= 440 && desc.height <= 530));
+        if (!common8 || fmt == NM_FMT_NONE || planeCount > 1 || xr10Panel || widgetSz) {
             static uint64_t sIosSeen[48];
             static std::atomic<uint32_t> sIosCnt{0};
-            const uint64_t key = (rawMtlFmt << 36) ^ ((uint64_t)surfFourCC << 4) ^ ((uint64_t)fmt << 1) ^ (uint64_t)planeCount;
+            const uint64_t key = (rawMtlFmt << 36) ^ ((uint64_t)surfFourCC << 4) ^ ((uint64_t)fmt << 1) ^ (uint64_t)planeCount ^ ((uint64_t)desc.width << 20) ^ ((uint64_t)desc.height << 32);
             bool seen = false;
             const uint32_t curN = sIosCnt.load(std::memory_order_relaxed);
             for (uint32_t k = 0; k < curN && k < 48u; ++k) {
@@ -43172,9 +43283,15 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
                         (char)((surfFourCC >> 24) & 0xFF), (char)((surfFourCC >> 16) & 0xFF),
                         (char)((surfFourCC >> 8) & 0xFF), (char)(surfFourCC & 0xFF), 0
                     };
-                    nm_v2_diag_logf("IOS mtl=%lu nm=%u 4cc='%s' pc=%zu pl=%lu %lux%lu bpr=%zu xr=%d",
-                        (unsigned long)rawMtlFmt, (unsigned)fmt, cc4, planeCount, (unsigned long)plane,
-                        (unsigned long)desc.width, (unsigned long)desc.height, bpr, (int)xr10Panel);
+                    uint32_t px0 = 0, px1 = 0;
+                    if (IOSurfaceLock(iosurface, kIOSurfaceLockReadOnly, nullptr) == kIOReturnSuccess) {
+                        const uint32_t *bp = (const uint32_t *)IOSurfaceGetBaseAddressOfPlane(iosurface, plane);
+                        if (bp && bpr >= 8) { px0 = bp[0]; px1 = bp[1]; }
+                        IOSurfaceUnlock(iosurface, kIOSurfaceLockReadOnly, nullptr);
+                    }
+                    nm_v2_diag_logf("IOS mtl=%lu nm=%u 4cc='%s' pc=%zu %lux%lu bpr=%zu px=%08x/%08x",
+                        (unsigned long)rawMtlFmt, (unsigned)fmt, cc4, planeCount,
+                        (unsigned long)desc.width, (unsigned long)desc.height, bpr, px0, px1);
                 }
             }
         }
@@ -47886,7 +48003,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
             const bool oddMask = (ca.writeMask != MTLColorWriteMaskAll && ca.writeMask != MTLColorWriteMaskNone);
             if (nonCommon || usesBc || oddMask) {
                 static std::atomic<uint32_t> sPsoDiagCnt{0};
-                if (sPsoDiagCnt.fetch_add(1u, std::memory_order_relaxed) < 60u) {
+                if (sPsoDiagCnt.fetch_add(1u, std::memory_order_relaxed) < 8u) {
                     nm_v2_diag_logf("PSO i=%lu mtl=%lu nm=%u bl=%d s=%lu d=%lu wm=0x%lx fs=%s",
                         (unsigned long)i, (unsigned long)rfmt, (unsigned)mapped,
                         (int)ca.isBlendingEnabled, (unsigned long)ca.sourceRGBBlendFactor,
