@@ -11129,11 +11129,10 @@ fn batch_commit_impl(
                     }
                 });
                 let is_a750 = d.chip_id == native_metal_schema::ADRENO750_CHIP_ID;
-                let vsc_default_on = is_a750 || d.chip_id == native_metal_schema::ADRENO650_CHIP_ID;
                 let vsc_disabled = if vsc_override >= 0 {
                     vsc_override != 0
                 } else {
-                    !vsc_default_on
+                    !is_a750
                 };
                 if !vsc_disabled {
                     let has_rp = opt_prepared.as_ref().map_or_else(

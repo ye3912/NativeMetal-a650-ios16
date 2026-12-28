@@ -1513,7 +1513,11 @@ NmEmitStatus emit_gmem_a650_binning_begin(IbWriter &writer,
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
 
-    NmEmitStatus st = writer.emit_reg32(VPC_SO_OVERRIDE(A6XX, .disable = false));
+    /* Exact Mesa tu_cmd_buffer.cc:285-291, 3556 (CHIP == A6XX): PKT4 VSC base regs BEFORE CP_SET_MODE(1). */
+    NmEmitStatus st = emit_a650_vsc_base_regs(writer, vsc_bo_va, vsc);
+    if (st != NM_EMIT_OK) return st;
+
+    st = writer.emit_reg32(VPC_SO_OVERRIDE(A6XX, .disable = false));
     if (st != NM_EMIT_OK) return st;
     st = emit_a650_bin_size(writer, plan.bin_w, plan.bin_h, BINNING_PASS,
                             BUFFERS_IN_GMEM, LRZ_FEEDBACK_EARLY_Z_LATE_Z);
@@ -1537,9 +1541,6 @@ NmEmitStatus emit_gmem_a650_binning_begin(IbWriter &writer,
     st = writer.emit_pkt7(CP_SET_MODE, &one, 1);
     if (st != NM_EMIT_OK) return st;
     st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
-    if (st != NM_EMIT_OK) return st;
-    /* Exact Mesa tu_cmd_buffer.cc:285-291 (CHIP == A6XX): emit non-context VSC base regs AFTER WFI. */
-    st = emit_a650_vsc_base_regs(writer, vsc_bo_va, vsc);
     if (st != NM_EMIT_OK) return st;
     st = writer.emit_reg32(A6XX_VFD_RENDER_MODE(.render_mode = BINNING_PASS));
     if (st != NM_EMIT_OK) return st;
