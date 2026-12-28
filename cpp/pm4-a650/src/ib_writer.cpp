@@ -1767,7 +1767,7 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
         ((flush_writes &&
           (!fast_sync ||
            (fast_ccu
-                ? ((src_has_shader || (is_a750() && want_ccu_clean)) &&
+                ? ((src_has_shader || (is_a750() && want_ccu_clean) || uche_inv_needed) &&
                    (has_dirty_uche || (exact_dirty_domains_disabled() && ((resource_hints & 1u) != 0u))))
                 : (has_dirty_uche || (exact_dirty_domains_disabled() && ((resource_hints & 1u) != 0u)))))) ||
          (is_a750() && uche_inv_needed && has_dirty_uche));

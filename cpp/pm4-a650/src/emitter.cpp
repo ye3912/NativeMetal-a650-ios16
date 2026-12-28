@@ -8700,7 +8700,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     }
                     st = writer.ensure_budget(80, 0, 0, NM_IB_SEG_CONTAINS_BLIT);
                     if (st != NM_EMIT_OK) return st;
-                    st = writer.emit_a740_barrier(true, true, true);
+                    st = writer.emit_a740_barrier_ex(true, true, true, NM_STAGE_BLIT, 0u, 0u);
                     if (st != NM_EMIT_OK) return st;
                     break;
                 }
@@ -8886,7 +8886,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     }
                     // Flush CCU (clean_ccu=true) + UCHE invalidate BEFORE any tail CP_MEM_WRITE so
                     // 256B CCU writeback cannot clobber tail bytes and subsequent shaders/CP see A2D data.
-                    st = writer.emit_a740_barrier(true, true, true);
+                    st = writer.emit_a740_barrier_ex(true, true, true, NM_STAGE_BLIT, 0u, 0u);
                     if (st != NM_EMIT_OK) return st;
                 }
                 if (rem > 0) {

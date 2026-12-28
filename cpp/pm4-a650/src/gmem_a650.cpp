@@ -1145,6 +1145,7 @@ NmEmitStatus emit_a650_ccu_transition(IbWriter &writer, bool to_gmem, bool force
             }
             st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
             if (st != NM_EMIT_OK) return st;
+            writer.mark_ccu_synced_idle();
             did_wfi = true;
         }
     }
@@ -2158,7 +2159,7 @@ NmEmitStatus emit_gmem_a650_pass_epilogue(IbWriter &writer) {
         st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
         if (st != NM_EMIT_OK) return st;
     }
-    writer.clear_dirty_domains();
+    writer.mark_all_synced_idle();
 
     const uint32_t zero = 0u;
     st = writer.emit_pkt7(CP_SKIP_IB2_ENABLE_GLOBAL, &zero, 1);

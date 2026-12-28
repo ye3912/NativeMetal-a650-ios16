@@ -634,18 +634,25 @@ public:
                     }
                     break;
                 case CP_EVENT_WRITE7: {
-                    if (__builtin_expect(detail::g_fast_sync_log_active.load(std::memory_order_relaxed) != 0u, 0)) {
+                    if (!raw_a6xx_event_ &&
+                        __builtin_expect(detail::g_fast_sync_log_active.load(std::memory_order_relaxed) != 0u, 0)) {
                         if (orig_ev8 == CACHE_INVALIDATE7 || orig_ev8 == CACHE_FLUSH7) {
                             detail::count_fast_sync_inv7(barrier_origin_);
                         }
                     }
                     if (orig_ev == CCU_RESOLVE) {
                         reset_barrier_state();
-                        dirty_domains_ |= exact_dirty_domains_disabled()
-                            ? (NM_DIRTY_CCU_COLOR | NM_DIRTY_CCU_DEPTH |
-                               NM_DIRTY_BLIT_CACHE | NM_DIRTY_IMAGE_WRITE)
-                            : (NM_DIRTY_CCU_COLOR | NM_DIRTY_CCU_DEPTH |
-                               NM_DIRTY_BLIT_CACHE);
+                        if (!exact_dirty_domains_disabled() && active_pass_id_ != 0u) {
+                            if (pass_has_color_) dirty_domains_ |= NM_DIRTY_CCU_COLOR;
+                            if (pass_has_ds_) dirty_domains_ |= NM_DIRTY_CCU_DEPTH;
+                            dirty_domains_ |= NM_DIRTY_BLIT_CACHE;
+                        } else {
+                            dirty_domains_ |= exact_dirty_domains_disabled()
+                                ? (NM_DIRTY_CCU_COLOR | NM_DIRTY_CCU_DEPTH |
+                                   NM_DIRTY_BLIT_CACHE | NM_DIRTY_IMAGE_WRITE)
+                                : (NM_DIRTY_CCU_COLOR | NM_DIRTY_CCU_DEPTH |
+                                   NM_DIRTY_BLIT_CACHE);
+                        }
                     } else if (orig_ev == LRZ_FLUSH_INVALIDATE || orig_ev == ZPASS_DONE) {
                         seg_had_lrz_flush_ = true;
                         barrier_wfi_done_ = false;
@@ -728,6 +735,34 @@ public:
     void mark_ccu_color_multi_mrt_or_layered() { ccu_color_multi_mrt_or_layered_ = true; }
     [[nodiscard]] bool ccu_color_multi_mrt_or_layered() const { return ccu_color_multi_mrt_or_layered_; }
     void clear_dirty_domains() { dirty_domains_ = 0u; }
+    // Mark CCU color/depth/blit domains clean, invalidated, and idle (leaves UCHE/image/CP_MEM_WRITE intact).
+    void mark_ccu_synced_idle() {
+        dirty_domains_ &= ~(NM_DIRTY_CCU_COLOR | NM_DIRTY_CCU_DEPTH | NM_DIRTY_BLIT_CACHE);
+        barrier_ccu_flushed_ = true;
+        barrier_color_ccu_flushed_ = true;
+        barrier_ccu_invalidated_ = true;
+        barrier_color_ccu_invalidated_ = true;
+        barrier_depth_ccu_invalidated_ = true;
+        barrier_wfi_done_ = true;
+        seg_had_lrz_flush_ = false;
+        ccu_color_multi_mrt_or_layered_ = false;
+    }
+    // Mark all cache domains clean, invalidated, and idle (only after full CCU+UCHE flush/inv + WMW + WFI).
+    void mark_all_synced_idle() {
+        dirty_domains_ = 0u;
+        barrier_uche_flushed_ = true;
+        barrier_ccu_flushed_ = true;
+        barrier_color_ccu_flushed_ = true;
+        barrier_uche_invalidated_ = true;
+        barrier_ccu_invalidated_ = true;
+        barrier_color_ccu_invalidated_ = true;
+        barrier_depth_ccu_invalidated_ = true;
+        barrier_cche_invalidated_ = true;
+        barrier_wfi_done_ = true;
+        seg_had_lrz_flush_ = false;
+        seg_had_cp_reg_to_mem_ = false;
+        ccu_color_multi_mrt_or_layered_ = false;
+    }
     void set_pass_dirty_profile(bool has_color, bool has_ds, bool has_uav_writes) {
         pass_has_color_ = has_color;
         pass_has_ds_ = has_ds;
