@@ -100,7 +100,8 @@ NmEmitStatus emit_gmem_a650_tile_begin(
     bool disable_sample_counter = false,
     const NmRenderPassAttachmentDesc *sep_stencil = nullptr,
     bool skip_fb_tile_begin_sync = false,
-    bool emit_a2d_scissor = true);
+    bool emit_a2d_scissor = true,
+    NmGmemTileCondSkip *partial_cond_skip = nullptr);
 
 /* Native A6XX tile end + resolve/store (BLIT_EVENT_STORE or store_cp_blit with gmem_base=0x0). */
 NmEmitStatus emit_gmem_a650_tile_end_mrt(
@@ -112,7 +113,8 @@ NmEmitStatus emit_gmem_a650_tile_end_mrt(
     const NmA740GmemClipRect *clip = nullptr,
     bool hw_vsc_active = false,
     bool disable_sample_counter = false,
-    const NmRenderPassAttachmentDesc *sep_stencil = nullptr);
+    const NmRenderPassAttachmentDesc *sep_stencil = nullptr,
+    NmGmemTileCondSkip *partial_cond_skip = nullptr);
 
 /* Native A6XX GMEM pass epilogue: clean+inv CCU & UCHE, restore RB_CCU_CNTL to SYSMEM (0x30000),
  * reset bin/window regs, restore VISIBILITY_OVERRIDE=1 and RM6_DIRECT_RENDER. */

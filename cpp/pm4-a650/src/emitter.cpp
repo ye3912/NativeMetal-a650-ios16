@@ -109,7 +109,7 @@ bool hw_vsc_disabled(uint32_t chip_id) {
         return (env[0] == '0') ? 0 : 1;
     }();
     if (override_state >= 0) return override_state != 0;
-    return chip_id != NM_ADRENO750_CHIP_ID;
+    return chip_id != NM_ADRENO750_CHIP_ID && chip_id != NM_ADRENO650_CHIP_ID;
 }
 
 std::atomic<int> g_a740_gmem_clear_ubwc_override{-1};
@@ -4512,11 +4512,12 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         int32_t gmem_lrz_reuse_slot = -1;
                         uint8_t gmem_lrz_init_prev_dir = 0u;
                         const bool gmem_lrz_tile_ok =
-                            (plan.total_tiles == 1u) ||
-                            (plan.total_tiles >= 2u &&
-                             !hw_vsc_disabled(limits.chip_id) &&
-                             limits.vsc_bo_va != 0ULL &&
-                             limits.vsc_bo_bytes >= vsc_min_bo_bytes);
+                            (limits.chip_id != NM_ADRENO650_CHIP_ID) &&
+                            ((plan.total_tiles == 1u) ||
+                             (plan.total_tiles >= 2u &&
+                              !hw_vsc_disabled(limits.chip_id) &&
+                              limits.vsc_bo_va != 0ULL &&
+                              limits.vsc_bo_bytes >= vsc_min_bo_bytes));
                         if (!sDisableLrzGmem &&
                             !raster_order_feedback &&
                             (rp.sample_count <= 1u) &&
@@ -7073,7 +7074,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             const bool can_skip_empty_vsc_tiles =
                                 !sDisableVscEmptyTileSkip &&
                                 run_hw_vsc &&
-                                writer.is_a750() &&
+                                (writer.is_a750() || writer.is_a650()) &&
                                 vsc_plan.used_pipes > 0u &&
                                 !pass_has_any_clear &&
                                 !gmem_has_oq &&
@@ -7095,7 +7096,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                 !sDisableVscEmptyTileSkip &&
                                 !sDisableVscPartialSkip &&
                                 run_hw_vsc &&
-                                writer.is_a750() &&
+                                (writer.is_a750() || writer.is_a650()) &&
                                 vsc_plan.used_pipes > 0u &&
                                 pass_has_any_clear &&
                                 !gmem_has_oq &&
@@ -7130,12 +7131,16 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                         const uint32_t last_w = ((plan.tile_count_x - 1u) % vsc_plan.pipe_w) + 1u;
                                         const uint32_t pw = (px + 1u == vsc_plan.pipe_count_x) ? last_w : vsc_plan.pipe_w;
                                         const uint32_t slot = local_y * pw + local_x;
-                                        const uint32_t reg_test =
-                                            A6XX_CP_REG_TEST_0_SCRATCH_MEM_OFFSET(pipe) |
-                                            A6XX_CP_REG_TEST_0_SOURCE(SOURCE_SCRATCH_MEM) |
-                                            A6XX_CP_REG_TEST_0_BIT(slot) |
-                                            A6XX_CP_REG_TEST_0_SKIP_WAIT_FOR_ME;
-                                        st = writer.emit_pkt7(CP_REG_TEST, &reg_test, 1);
+                                        if (writer.is_a650()) {
+                                            st = emit_gmem_a650_vsc_reg_test(writer, pipe, slot, /*skip_wfm=*/false);
+                                        } else {
+                                            const uint32_t reg_test =
+                                                A6XX_CP_REG_TEST_0_SCRATCH_MEM_OFFSET(pipe) |
+                                                A6XX_CP_REG_TEST_0_SOURCE(SOURCE_SCRATCH_MEM) |
+                                                A6XX_CP_REG_TEST_0_BIT(slot) |
+                                                A6XX_CP_REG_TEST_0_SKIP_WAIT_FOR_ME;
+                                            st = writer.emit_pkt7(CP_REG_TEST, &reg_test, 1);
+                                        }
                                         if (st != NM_EMIT_OK) return st;
                                         const uint32_t cond_hdr[2] = {
                                             CP_COND_REG_EXEC_0_MODE(PRED_TEST),
@@ -7189,7 +7194,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                                                     run_hw_vsc ? &vsc_plan : nullptr,
                                                                     gmem_has_oq, sep_stencil_ptr,
                                                                     defer_fb_tile_begin_sync,
-                                                                    gmem_pass_uses_cp_blit || true)
+                                                                    gmem_pass_uses_cp_blit || true,
+                                                                    partial_skip_ptr)
                                         : emit_gmem_tile_begin(writer, rp, plan, tx, ty,
                                                                cur_reset_mask,
                                                                fb_desc_word_offset, gmem_fb_tex_count,
@@ -7233,7 +7239,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                     }
                                     st = writer.is_a650()
                                         ? emit_gmem_a650_tile_end_mrt(writer, rp, plan, resolve_colors, resolve_mask,
-                                                                      tile_clip, run_hw_vsc, gmem_has_oq, sep_stencil_ptr)
+                                                                      tile_clip, run_hw_vsc, gmem_has_oq, sep_stencil_ptr,
+                                                                      partial_skip_ptr)
                                         : emit_gmem_tile_end_mrt(writer, rp, plan, resolve_colors, resolve_mask,
                                                                  tile_clip, run_hw_vsc, gmem_has_oq, sep_stencil_ptr,
                                                                  gmem_fb_tex_count > 0u, partial_skip_ptr);
@@ -7633,6 +7640,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         return e && e[0] != '\0' && e[0] != '0';
                     }();
                     const bool lrz_pass_env_ok =
+                        (limits.chip_id != NM_ADRENO650_CHIP_ID) &&
                         !sDisableLrz && !sys_fb_raster_order && !sys_has_any_barrier && !need_msaa_gmem_clear_prepass;
                     if (limits.lrz_tracker && limits.lrz_tracker->slot_bytes >= 0x2000u) {
                         if (lrz_pass_env_ok && rp.has_depth_stencil && rp.depth_stencil.va != 0ULL) {
