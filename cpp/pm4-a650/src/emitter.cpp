@@ -2,6 +2,7 @@
 #include "pm4_a740/descriptors_a740.h"
 #include "pm4_a740/fail_site.hpp"
 #include "pm4_a740/ib_writer.hpp"
+#include "pm4_a740/gmem_a650.hpp"
 #include "pm4_a740/pm4_a740_cabi.h"
 #include "pm4_a740/ubwc_a740.h"
 
@@ -501,7 +502,8 @@ bool pack_fb_fetch_descriptors(const NmRenderPassBeginPayload &rp,
                                const NmA740GmemTilePlan *gmem_plan,
                                uint32_t fb_fetch_mask,
                                std::vector<uint32_t> &out_words,
-                               uint32_t &out_num_tex) {
+                               uint32_t &out_num_tex,
+                               bool is_a650 = false) {
     out_words.clear();
     out_num_tex = 0u;
     if (fb_fetch_mask == 0u || rp.color_count == 0u) {
@@ -546,6 +548,7 @@ bool pack_fb_fetch_descriptors(const NmRenderPassBeginPayload &rp,
                 g_pm4_last_tag = "fb_gmem_pitch";
                 return false;
             }
+            /* descriptors_a740 rejects gpu_va == 0; pass placeholder and overwrite DW4/5 below for A650. */
             tp.gpu_va = NM_ADRENO740_GMEM_BASE + static_cast<uint64_t>(gmem_plan->color_gmem_offset[i]);
             tp.width = rp.render_width;
             tp.height = rp.render_height;
@@ -599,6 +602,14 @@ bool pack_fb_fetch_descriptors(const NmRenderPassBeginPayload &rp,
                 dst[0] = (dst[0] & ~A6XX_TEX_MEMOBJ_0_FMT__MASK) | A6XX_TEX_MEMOBJ_0_FMT(FMT6_5_5_5_1_UNORM);
             }
             dst[3] = 0u;
+            if (is_a650) {
+                /* A650 (ADRENO_6XX_GEN3): gmem_base == 0x0, NOT A740's 0x01000000! */
+                const uint64_t real_gmem_va =
+                    NM_A650_GMEM_BASE_VA + static_cast<uint64_t>(gmem_plan->color_gmem_offset[i]);
+                dst[4] = static_cast<uint32_t>(real_gmem_va & 0xFFFFFFFFULL);
+                dst[5] = (dst[5] & ~0x1FFFFu) |
+                         static_cast<uint32_t>((real_gmem_va >> 32u) & 0x1FFFFULL);
+            }
         }
     }
     out_num_tex = num_tex;
@@ -1849,9 +1860,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
         if (!gmem_ccu_active) {
             return NM_EMIT_OK;
         }
-        NmEmitStatus es = writer.ensure_budget(120, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS);
+        NmEmitStatus es = writer.ensure_budget(160, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS);
         if (es != NM_EMIT_OK) return es;
-        es = emit_gmem_pass_epilogue(writer);
+        es = writer.is_a650() ? emit_gmem_a650_pass_epilogue(writer) : emit_gmem_pass_epilogue(writer);
         if (es != NM_EMIT_OK) return es;
         gmem_ccu_active = false;
         return NM_EMIT_OK;
@@ -3874,9 +3885,12 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         if (!out->needed) {
                             return NM_EMIT_OK;
                         }
-                        const NmEmitStatus plan_st = nm_a740_plan_gmem_tiles_mrt_for_chip_ex(
-                            limits.chip_id, &out->rp, nullptr, 0u,
-                            out->has_sep_stencil ? &out->sep_stencil : nullptr, &out->tile_plan);
+                        const NmEmitStatus plan_st = (limits.chip_id == NM_ADRENO650_CHIP_ID)
+                            ? nm_a650_plan_gmem_tiles(&out->rp, nullptr, 0u,
+                                                      out->has_sep_stencil ? &out->sep_stencil : nullptr, &out->tile_plan)
+                            : nm_a740_plan_gmem_tiles_mrt_for_chip_ex(
+                                  limits.chip_id, &out->rp, nullptr, 0u,
+                                  out->has_sep_stencil ? &out->sep_stencil : nullptr, &out->tile_plan);
                         if (plan_st != NM_EMIT_OK) {
                             return plan_st;
                         }
@@ -4007,8 +4021,10 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     if (rp.render_mode == NM_RENDER_MODE_GMEM) {
                         // Phase 3 Layer 2/5/7: A740 GMEM Binning & Resolve multi-tile pass (1..8 MRTs,
                         // MSAA 2x/4x with BLIT_EVENT_STORE fast resolve OR Mesa store_cp_blit)!
-                        st = nm_a740_plan_gmem_tiles_mrt_for_chip_ex(
-                            limits.chip_id, &rp, resolve_colors, resolve_mask, sep_stencil_ptr, &plan);
+                        st = (limits.chip_id == NM_ADRENO650_CHIP_ID)
+                            ? nm_a650_plan_gmem_tiles(&rp, resolve_colors, resolve_mask, sep_stencil_ptr, &plan)
+                            : nm_a740_plan_gmem_tiles_mrt_for_chip_ex(
+                                  limits.chip_id, &rp, resolve_colors, resolve_mask, sep_stencil_ptr, &plan);
                         if (st == NM_EMIT_ERR_UNSUPPORTED_FEATURE && can_fallback_to_sysmem(rp)) {
                             // E.g. 8-MRT GMEM block budget exceeded -> cleanly use Sysmem if legal.
                             rp.render_mode = NM_RENDER_MODE_SYSMEM;
@@ -4339,8 +4355,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                 bool any_color_uses_cp_blit_store = false;
                                 for (uint32_t k = 0u; k < rp.color_count; ++k) {
                                     if (rp.colors[k].pixel_format != NM_FMT_NONE &&
-                                        nm_a740_gmem_color_store_uses_cp_blit(
-                                            &rp.colors[k], rp.sample_count, rp.render_width, rp.render_height) != 0) {
+                                        ((limits.chip_id == NM_ADRENO650_CHIP_ID)
+                                             ? nm_a650_gmem_color_store_uses_cp_blit(&rp.colors[k], rp.sample_count, rp.render_width, rp.render_height)
+                                             : nm_a740_gmem_color_store_uses_cp_blit(&rp.colors[k], rp.sample_count, rp.render_width, rp.render_height)) != 0) {
                                         any_color_uses_cp_blit_store = true;
                                         break;
                                     }
@@ -4466,7 +4483,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         IbWriter preamble_scratch(scratch_lim, std::move(tls_gmem_preamble_batch));
                         st = preamble_scratch.ensure_budget(640, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS);
                         if (st != NM_EMIT_OK) return st;
-                        st = emit_gmem_pass_preamble(preamble_scratch, rp, plan, false, false, sep_stencil_ptr);
+                        st = preamble_scratch.is_a650()
+                            ? emit_gmem_a650_pass_preamble(preamble_scratch, rp, plan, false, false, sep_stencil_ptr)
+                            : emit_gmem_pass_preamble(preamble_scratch, rp, plan, false, false, sep_stencil_ptr);
                         if (st != NM_EMIT_OK) return st;
                         st = preamble_scratch.finish(tls_gmem_preamble_batch);
                         if (st != NM_EMIT_OK) return st;
@@ -4811,24 +4830,27 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                        ((p.resolve_h_aligned > r.render_height) && (att.height > r.render_height));
                             };
                             // Fixed emit_gmem_tile_begin (35) + emit_gmem_tile_end_mrt (12) + partial skip (16) (+17 headroom).
-                            uint64_t tile_ctrl_words = 80ULL;
+                            const bool is_a650_budget = (limits.chip_id == NM_ADRENO650_CHIP_ID);
+                            uint64_t tile_ctrl_words = is_a650_budget ? 160ULL : 80ULL;
                             for (uint32_t k = 0; k < r.color_count; ++k) {
                                 const auto &att = r.colors[k];
                                 if (att.pixel_format == NM_FMT_NONE) continue;
-                                const bool cp_blit_store = nm_a740_gmem_color_store_uses_cp_blit(
-                                    &att, r.sample_count, r.render_width, r.render_height) != 0;
-                                if (att.load_action != NM_LOAD_ACTION_DONT_CARE) tile_ctrl_words += 28ULL;
+                                const bool cp_blit_store = (is_a650_budget
+                                    ? nm_a650_gmem_color_store_uses_cp_blit(&att, r.sample_count, r.render_width, r.render_height)
+                                    : nm_a740_gmem_color_store_uses_cp_blit(&att, r.sample_count, r.render_width, r.render_height)) != 0;
+                                if (att.load_action != NM_LOAD_ACTION_DONT_CARE) tile_ctrl_words += is_a650_budget ? 48ULL : 28ULL;
                                 if (!cp_blit_store && needs_unaligned_preload(att, att.load_action, att.store_action)) {
-                                    tile_ctrl_words += 30ULL;
+                                    tile_ctrl_words += is_a650_budget ? 48ULL : 30ULL;
                                 }
                                 if (att.store_action == NM_STORE_ACTION_STORE ||
                                     att.store_action == NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE) {
-                                    tile_ctrl_words += cp_blit_store ? 64ULL : 28ULL;
+                                    tile_ctrl_words += cp_blit_store ? (is_a650_budget ? 112ULL : 64ULL)
+                                                                     : (is_a650_budget ? 48ULL : 28ULL);
                                 }
                                 if (att.store_action == NM_STORE_ACTION_MULTISAMPLE_RESOLVE ||
                                     att.store_action == NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE) {
-                                    // Resolve targets are not known here and may need store_cp_blit (64 dwords).
-                                    tile_ctrl_words += 64ULL;
+                                    // Resolve targets are not known here and may need store_cp_blit.
+                                    tile_ctrl_words += is_a650_budget ? 112ULL : 64ULL;
                                 }
                             }
                             if (r.has_depth_stencil) {
@@ -5293,8 +5315,10 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                     if (prev_overlaps_res2) break;
 
                                     NmA740GmemTilePlan cand_plan{};
-                                    if (nm_a740_plan_gmem_tiles_mrt_for_chip(
-                                            limits.chip_id, &cand_rp, resolve2, resolve_mask2, &cand_plan) !=
+                                    if (((limits.chip_id == NM_ADRENO650_CHIP_ID)
+                                             ? nm_a650_plan_gmem_tiles(&cand_rp, resolve2, resolve_mask2, nullptr, &cand_plan)
+                                             : nm_a740_plan_gmem_tiles_mrt_for_chip(
+                                                   limits.chip_id, &cand_rp, resolve2, resolve_mask2, &cand_plan)) !=
                                         NM_EMIT_OK) {
                                         break;
                                     }
@@ -5302,7 +5326,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                     // Build candidate preamble + seam-reset + P2 body words into scratch writers.
                                     IbWriter cand_pre_w(scratch_lim);
                                     if (cand_pre_w.ensure_budget(640, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS) != NM_EMIT_OK ||
-                                        emit_gmem_pass_preamble(cand_pre_w, cand_rp, cand_plan) != NM_EMIT_OK) {
+                                        (cand_pre_w.is_a650()
+                                             ? emit_gmem_a650_pass_preamble(cand_pre_w, cand_rp, cand_plan)
+                                             : emit_gmem_pass_preamble(cand_pre_w, cand_rp, cand_plan)) != NM_EMIT_OK) {
                                         break;
                                     }
                                     SegmentedBatch cand_pre_batch{};
@@ -5620,7 +5646,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             (!sDisableA750FbVsc && limits.chip_id == NM_ADRENO750_CHIP_ID);
                         const bool vsc_pipes_ok = vsc_bo_ready && gmem_budget.use_ib2 &&
                             !body_batch.words.empty() && vsc_fb_allowed &&
-                            vsc_tile_draw_fit && plan_gmem_vsc_pipes(plan, vsc_plan, limits.vsc_bo_bytes, limits.chip_id);
+                            vsc_tile_draw_fit && ((limits.chip_id == NM_ADRENO650_CHIP_ID)
+             ? plan_gmem_a650_vsc_pipes(plan, vsc_plan, limits.vsc_bo_bytes)
+             : plan_gmem_vsc_pipes(plan, vsc_plan, limits.vsc_bo_bytes, limits.chip_id));
                         const bool vsc_eligible_base = vsc_pipes_ok;
 
                         // Pre-VSC FB-fetch cost guard (`nm04a`): without HW VSC tile-visibility
@@ -5842,7 +5870,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         if (is_fb_fetch_pass && !fb_fetch_pre_vsc_demote) {
                             const uint32_t eff_mask = gmem_fb_fetch_mask ? gmem_fb_fetch_mask : 1u;
                             if (!pack_fb_fetch_descriptors(rp, &plan, eff_mask,
-                                                           gmem_fb_desc_words, gmem_fb_tex_count)) {
+                                                           gmem_fb_desc_words, gmem_fb_tex_count,
+                                                           limits.chip_id == NM_ADRENO650_CHIP_ID)) {
                                 fb_fetch_gmem_unsupported = true;
                             } else {
                                 add_gmem_fb_fetch_budget(gmem_budget, gmem_fb_desc_words.size());
@@ -6434,7 +6463,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             if (fb_fetch_pre_vsc_demote && gmem_fb_tex_count == 0u) {
                                 const uint32_t eff_mask = gmem_fb_fetch_mask ? gmem_fb_fetch_mask : 1u;
                                 if (!pack_fb_fetch_descriptors(rp, &plan, eff_mask,
-                                                               gmem_fb_desc_words, gmem_fb_tex_count)) {
+                                                               gmem_fb_desc_words, gmem_fb_tex_count,
+                                                               limits.chip_id == NM_ADRENO650_CHIP_ID)) {
                                     return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
                                 }
                                 add_gmem_fb_fetch_budget(gmem_budget, gmem_fb_desc_words.size());
@@ -6552,8 +6582,11 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             // Setting it globally on GMEM FB-fetch passes serializes overlapping triangles
                             // across every tile (+138 ms on WLE 6-MRT G-buffer, +12 ms on transparents).
                             const bool gmem_fb_order = raster_order_feedback;
-                            st = emit_gmem_pass_preamble(writer, rp, plan, gmem_fb_order, gmem_ccu_active,
-                                                         sep_stencil_ptr, cb_pass);
+                            st = writer.is_a650()
+                                ? emit_gmem_a650_pass_preamble(writer, rp, plan, gmem_fb_order, gmem_ccu_active,
+                                                               sep_stencil_ptr)
+                                : emit_gmem_pass_preamble(writer, rp, plan, gmem_fb_order, gmem_ccu_active,
+                                                          sep_stencil_ptr, cb_pass);
                             if (st != NM_EMIT_OK) return st;
                             gmem_ccu_active = true;
 
@@ -6810,11 +6843,15 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                         if (st != NM_EMIT_OK) return st;
                                     }
                                 }
-                                st = emit_gmem_binning_pass_begin(writer, rp, plan, vsc_plan, vsc_va);
+                                st = writer.is_a650()
+                                    ? emit_gmem_a650_binning_begin(writer, rp, plan, vsc_plan, vsc_va)
+                                    : emit_gmem_binning_pass_begin(writer, rp, plan, vsc_plan, vsc_va);
                                 if (st != NM_EMIT_OK) return st;
                                 st = writer.emit_ib2_call(bin_ib2_offset, bin_ib2_count);
                                 if (st != NM_EMIT_OK) return st;
-                                st = emit_gmem_binning_pass_end(writer, vsc_va, gmem_lrz_state.active, &vsc_plan, cb_pass);
+                                st = writer.is_a650()
+                                    ? emit_gmem_a650_binning_end(writer, vsc_va, gmem_lrz_state.active, &vsc_plan)
+                                    : emit_gmem_binning_pass_end(writer, vsc_va, gmem_lrz_state.active, &vsc_plan, cb_pass);
                                 if (st != NM_EMIT_OK) return st;
                                 if (prof_is_armed() && prof_gmem_start != UINT32_MAX && t_prof.entries.size() + 2u <= 512u) {
                                     st = emit_prof_ts(writer, prof_gmem_bin_end);
@@ -7037,8 +7074,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                 const bool do_store =
                                     (att.store_action == NM_STORE_ACTION_STORE ||
                                      att.store_action == NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE);
-                                if (do_store && nm_a740_gmem_color_store_uses_cp_blit(
-                                                    &att, rp.sample_count, rp.render_width, rp.render_height) != 0) {
+                                if (do_store && ((limits.chip_id == NM_ADRENO650_CHIP_ID)
+                                                     ? nm_a650_gmem_color_store_uses_cp_blit(&att, rp.sample_count, rp.render_width, rp.render_height)
+                                                     : nm_a740_gmem_color_store_uses_cp_blit(&att, rp.sample_count, rp.render_width, rp.render_height)) != 0) {
                                     gmem_pass_uses_cp_blit = true;
                                 }
                             }
@@ -7132,15 +7170,24 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                         (can_partial_skip_empty_vsc_tiles && !prof_this_tile)
                                             ? &partial_skip_state
                                             : nullptr;
-                                    st = emit_gmem_tile_begin(writer, rp, plan, tx, ty,
-                                                              cur_reset_mask,
-                                                              fb_desc_word_offset, gmem_fb_tex_count,
-                                                              !has_body_fb_loads, tile_clip,
-                                                              run_hw_vsc ? &vsc_plan : nullptr,
-                                                              gmem_has_oq, sep_stencil_ptr,
-                                                              defer_fb_tile_begin_sync,
-                                                              gmem_pass_uses_cp_blit || !writer.is_a750(),
-                                                              partial_skip_ptr);
+                                    st = writer.is_a650()
+                                        ? emit_gmem_a650_tile_begin(writer, rp, plan, tx, ty,
+                                                                    cur_reset_mask,
+                                                                    fb_desc_word_offset, gmem_fb_tex_count,
+                                                                    !has_body_fb_loads, tile_clip,
+                                                                    run_hw_vsc ? &vsc_plan : nullptr,
+                                                                    gmem_has_oq, sep_stencil_ptr,
+                                                                    defer_fb_tile_begin_sync,
+                                                                    gmem_pass_uses_cp_blit || true)
+                                        : emit_gmem_tile_begin(writer, rp, plan, tx, ty,
+                                                               cur_reset_mask,
+                                                               fb_desc_word_offset, gmem_fb_tex_count,
+                                                               !has_body_fb_loads, tile_clip,
+                                                               run_hw_vsc ? &vsc_plan : nullptr,
+                                                               gmem_has_oq, sep_stencil_ptr,
+                                                               defer_fb_tile_begin_sync,
+                                                               gmem_pass_uses_cp_blit || !writer.is_a750(),
+                                                               partial_skip_ptr);
                                     is_first_tile = false;
                                     if (st != NM_EMIT_OK) return st;
                                     st = emit_sub_ts(0u);
@@ -7173,9 +7220,12 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                         st = emit_sub_ts(1u);
                                         if (st != NM_EMIT_OK) return st;
                                     }
-                                    st = emit_gmem_tile_end_mrt(writer, rp, plan, resolve_colors, resolve_mask,
-                                                                tile_clip, run_hw_vsc, gmem_has_oq, sep_stencil_ptr,
-                                                                gmem_fb_tex_count > 0u, partial_skip_ptr);
+                                    st = writer.is_a650()
+                                        ? emit_gmem_a650_tile_end_mrt(writer, rp, plan, resolve_colors, resolve_mask,
+                                                                      tile_clip, run_hw_vsc, gmem_has_oq, sep_stencil_ptr)
+                                        : emit_gmem_tile_end_mrt(writer, rp, plan, resolve_colors, resolve_mask,
+                                                                 tile_clip, run_hw_vsc, gmem_has_oq, sep_stencil_ptr,
+                                                                 gmem_fb_tex_count > 0u, partial_skip_ptr);
                                     if (st != NM_EMIT_OK) return st;
                                     st = emit_sub_ts(99u);
                                     if (st != NM_EMIT_OK) return st;
@@ -7268,7 +7318,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             // Always emit full GMEM pass epilogue (CACHE_FLUSH7 + CCU clean/inv + WFI)
                             // on BOTH A740 and A750 so UCHE/SSBO/image writes stay coherent across
                             // pass boundaries even if the next pass demotes to SYSMEM or splits segments.
-                            st = emit_gmem_pass_epilogue(writer);
+                            st = writer.is_a650() ? emit_gmem_a650_pass_epilogue(writer)
+                                                  : emit_gmem_pass_epilogue(writer);
                             if (st != NM_EMIT_OK) return st;
                             if (gmem_has_oq) {
                                 st = emit_oq_epilogue(writer, limits.oq_scratch_va, cur_pass_oq.vis_buf_va,
@@ -7458,20 +7509,29 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             pre_plan.has_sep_stencil ? &pre_plan.sep_stencil : nullptr;
                         st = writer.ensure_a740_3d_static_init();
                         if (st != NM_EMIT_OK) return st;
-                        st = emit_gmem_pass_preamble(writer, clear_prepass_rp, clear_prepass_plan, false, false, pre_sep_ptr);
+                        st = writer.is_a650()
+                            ? emit_gmem_a650_pass_preamble(writer, clear_prepass_rp, clear_prepass_plan, false, false, pre_sep_ptr)
+                            : emit_gmem_pass_preamble(writer, clear_prepass_rp, clear_prepass_plan, false, false, pre_sep_ptr);
                         if (st != NM_EMIT_OK) return st;
                         for (uint32_t ty = 0; ty < clear_prepass_plan.tile_count_y; ++ty) {
                             for (uint32_t ix = 0; ix < clear_prepass_plan.tile_count_x; ++ix) {
                                 const uint32_t tx = (ty & 1u) ? (clear_prepass_plan.tile_count_x - 1u - ix) : ix;
-                                st = emit_gmem_tile_begin(writer, clear_prepass_rp, clear_prepass_plan, tx, ty, 0u,
-                                                          0u, 0u, true, nullptr, nullptr, false, pre_sep_ptr);
+                                st = writer.is_a650()
+                                    ? emit_gmem_a650_tile_begin(writer, clear_prepass_rp, clear_prepass_plan, tx, ty, 0u,
+                                                                0u, 0u, true, nullptr, nullptr, false, pre_sep_ptr)
+                                    : emit_gmem_tile_begin(writer, clear_prepass_rp, clear_prepass_plan, tx, ty, 0u,
+                                                           0u, 0u, true, nullptr, nullptr, false, pre_sep_ptr);
                                 if (st != NM_EMIT_OK) return st;
-                                st = emit_gmem_tile_end_mrt(writer, clear_prepass_rp, clear_prepass_plan, nullptr, 0u,
-                                                            nullptr, false, false, pre_sep_ptr);
+                                st = writer.is_a650()
+                                    ? emit_gmem_a650_tile_end_mrt(writer, clear_prepass_rp, clear_prepass_plan, nullptr, 0u,
+                                                                  nullptr, false, false, pre_sep_ptr)
+                                    : emit_gmem_tile_end_mrt(writer, clear_prepass_rp, clear_prepass_plan, nullptr, 0u,
+                                                             nullptr, false, false, pre_sep_ptr);
                                 if (st != NM_EMIT_OK) return st;
                             }
                         }
-                        st = emit_gmem_pass_epilogue(writer);
+                        st = writer.is_a650() ? emit_gmem_a650_pass_epilogue(writer)
+                                              : emit_gmem_pass_epilogue(writer);
                         if (st != NM_EMIT_OK) return st;
                         {
                             BarrierOriginScope origin(writer, NmBarrierOrigin::GmemPass);

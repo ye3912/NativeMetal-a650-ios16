@@ -6,6 +6,7 @@
 
 #include "pm4_a740/fail_site.hpp"
 #include "pm4_a740/gmem_a740.h"
+#include "pm4_a740/gmem_a650.hpp"
 #include "pm4_a740/ib_writer.hpp"
 #include "pm4_a740/ubwc_a740.h"
 
@@ -1495,22 +1496,14 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
     // canonical A650 SYSMEM CCU layout (color_off=0x30000, FULL) with WFI + PKT4 on SYSMEM
     // pass begin so a preceding GMEM pass (0x114000, QUARTER) can never leave stale CCU bounds.
     {
-        const auto ccu_cntl = RB_CCU_CNTL(
-            A6XX,
-            .depth_cache_size = CCU_CACHE_SIZE_FULL,
-            .depth_offset = 0u,
-            .color_cache_size = CCU_CACHE_SIZE_FULL,
-            .color_offset = NM_A650_SYSMEM_COLOR_CCU_OFFSET,
-        );
-        if (!writer.last_pkt_was_wfi()) {
-            st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
-            if (st != NM_EMIT_OK) return st;
-        }
-        st = writer.emit_reg32(ccu_cntl);
+        /* Mesa tu_emit_cache_flush_ccu<A6XX> (tu_cmd_buffer.cc:676-737): always flush+invalidate
+         * CCU and wait idle before writing RB_CCU_CNTL (0x8e07) when dirty or switching modes. */
+        const bool need_ccu_flush =
+            !writer.ccu_cntl_emitted() ||
+            ((writer.dirty_domains() &
+              (IbWriter::NM_DIRTY_CCU_COLOR | IbWriter::NM_DIRTY_CCU_DEPTH | IbWriter::NM_DIRTY_BLIT_CACHE)) != 0u);
+        st = emit_a650_ccu_transition(writer, false, need_ccu_flush);
         if (st != NM_EMIT_OK) return st;
-        if (!writer.ccu_cntl_emitted()) {
-            writer.mark_ccu_cntl_emitted();
-        }
     }
 
     // Canonical A740 Sysmem CCU layout (0x180000 FULL, matching Mesa tu_cmd_buffer.cc:660-678,

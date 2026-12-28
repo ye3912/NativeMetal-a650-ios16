@@ -386,6 +386,16 @@ public:
         batch_.words.push_back(static_cast<uint32_t>((combined >> 32) & 0xFFFFFFFFu));
         return NM_EMIT_OK;
     }
+    /* Emit a native A6XX CP_EVENT_WRITE bypassing A7XX->A6XX event code translation
+     * (critical: 0x31 is CACHE_INVALIDATE on A6XX, NOT A7XX CACHE_CLEAN!). */
+    NmEmitStatus emit_a6xx_event_raw(const uint32_t *payload, uint32_t count) {
+        const bool prev = raw_a6xx_event_;
+        raw_a6xx_event_ = true;
+        const NmEmitStatus st = emit_pkt7(CP_EVENT_WRITE, payload, count);
+        raw_a6xx_event_ = prev;
+        return st;
+    }
+
     NM_PM4_ALWAYS_INLINE NmEmitStatus emit_pkt7(enum adreno_pm4_type3_packets opcode, const uint32_t *payload, uint32_t count) {
         if (__builtin_expect(count > 0x3FFFu || (count > 0u && !payload), 0)) {
             return NM_EMIT_ERR_INVALID_ARGUMENT;
@@ -396,7 +406,7 @@ public:
         const uint32_t orig_ev8 = (orig_opcode == CP_EVENT_WRITE7 && count > 0u && payload)
             ? (payload[0] & 0xFFu) : 0xFFu;
         uint32_t a650_ev_buf[4] = {};
-        if (is_a650()) {
+        if (is_a650() && !raw_a6xx_event_) {
             switch (opcode) {
                 case CP_THREAD_CONTROL:
                 case CP_BV_BR_COUNT_OPS:
@@ -927,6 +937,7 @@ private:
     bool concurrent_bin_active_ = false;
     int8_t last_vpc_attr_gmem_ = -1; // -1 = unknown, 0 = sysmem, 1 = gmem (caches A750 VPC_ATTR_BUF_GMEM_* + CP_THREAD_CONTROL)
     bool in_barrier_emit_ = false;
+    bool raw_a6xx_event_ = false;
     NmBarrierOrigin barrier_origin_ = NmBarrierOrigin::Other;
     bool barrier_uche_flushed_ = false;
     bool barrier_ccu_flushed_ = false;
