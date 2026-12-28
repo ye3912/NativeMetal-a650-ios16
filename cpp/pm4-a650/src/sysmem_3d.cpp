@@ -4311,8 +4311,6 @@ NmEmitStatus emit_sysmem_lrz_begin(IbWriter &writer, uint64_t lrz_scratch_va,
                                    bool defer_lrz_clear_event) {
     lrz_out = NmSysmemLrzState{};
     if (writer.is_a650()) {
-        // Adreno 650 does not implement A7XX LRZ registers/CP_EVENT_WRITE7(LRZ_CLEAR);
-        // never enable GRAS_LRZ_CNTL against uninitialized scratch memory on A650.
         return NM_EMIT_OK;
     }
     if (lrz_scratch_va == 0ULL || (lrz_scratch_va & 0xFFFu) != 0ULL || lrz_scratch_bytes < 0x2000u) {

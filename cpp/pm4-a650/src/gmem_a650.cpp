@@ -1513,7 +1513,7 @@ NmEmitStatus emit_gmem_a650_binning_begin(IbWriter &writer,
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
 
-    /* Exact Mesa tu_cmd_buffer.cc:285-291, 3556 (CHIP == A6XX): PKT4 VSC base regs BEFORE CP_SET_MODE(1). */
+    /* Exact Mesa tu_cmd_buffer.cc:285-291 (CHIP == A6XX): PKT4 VSC base regs, never CP_SET_PSEUDO_REG. */
     NmEmitStatus st = emit_a650_vsc_base_regs(writer, vsc_bo_va, vsc);
     if (st != NM_EMIT_OK) return st;
 
@@ -1659,8 +1659,7 @@ NmEmitStatus emit_gmem_a650_tile_begin(IbWriter &writer,
                                        bool disable_sample_counter,
                                        const NmRenderPassAttachmentDesc *sep_stencil,
                                        bool skip_fb_tile_begin_sync,
-                                       bool emit_a2d_scissor,
-                                       NmGmemTileCondSkip *partial_cond_skip) {
+                                       bool emit_a2d_scissor) {
     Rects rects{};
     if (!compute_rects(rp, plan, clip, rects)) return NM_EMIT_ERR_INVALID_ARGUMENT;
     const auto &mem = rects.mem;
@@ -1747,172 +1746,6 @@ NmEmitStatus emit_gmem_a650_tile_begin(IbWriter &writer,
     if (disable_sample_counter) {
         st = writer.emit_reg32(A6XX_RB_SAMPLE_COUNTER_CNTL(.disable = true));
         if (st != NM_EMIT_OK) return st;
-    }
-
-    static const bool sPartialSkipNoBody = []() {
-        const char *e = getenv("NATIVE_METAL_PARTIAL_SKIP_NO_BODY");
-        return e && e[0] != '\0' && e[0] != '0';
-    }();
-    if (partial_cond_skip != nullptr && vsc != nullptr && vsc->used_pipes > 0u) {
-        auto att_stores = [](uint32_t store_act) -> bool {
-            return store_act == NM_STORE_ACTION_STORE ||
-                   store_act == NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE;
-        };
-        /* (1) Unconditionally clear ONLY CLEAR+STORE attachments (empty tiles get clear color). */
-        bool emitted_uncond_clear = false;
-        for (uint32_t i = 0u; i < rp.color_count; ++i) {
-            const auto &ci = rp.colors[i];
-            if (ci.pixel_format == NM_FMT_NONE) continue;
-            if (ci.load_action == NM_LOAD_ACTION_CLEAR && att_stores(ci.store_action)) {
-                uint32_t cvals[4]{};
-                nm_a740_pack_resolve_clear_color(ci.pixel_format, ci.clear_value, cvals);
-                st = emit_a650_blit_clear(writer, ci, plan.color_gmem_offset[i], rp.sample_count,
-                                          i, Aspect::Color, cvals, clr.x0, clr.y0, clr.x2, clr.y2);
-                if (st != NM_EMIT_OK) return st;
-                emitted_uncond_clear = true;
-            }
-        }
-        if (rp.has_depth_stencil) {
-            const auto &ds = rp.depth_stencil;
-            const bool s8_only = (ds.pixel_format == NM_FMT_STENCIL8);
-            const bool has_sep = ((ds.flags & NM_ATT_FLAG_HAS_SEPARATE_STENCIL) != 0u);
-            if (has_sep && (!sep_stencil || s8_only)) return NM_EMIT_ERR_INVALID_ARGUMENT;
-            if (!s8_only && ds.load_action == NM_LOAD_ACTION_CLEAR && att_stores(ds.store_action)) {
-                uint32_t dvals[4]{};
-                nm_a740_pack_resolve_clear_color(ds.pixel_format, ds.clear_value, dvals);
-                st = emit_a650_blit_clear(writer, ds, plan.depth_gmem_offset, rp.sample_count,
-                                          0x8u, Aspect::Depth, dvals, clr.x0, clr.y0, clr.x2, clr.y2);
-                if (st != NM_EMIT_OK) return st;
-                emitted_uncond_clear = true;
-            }
-            if (s8_only || ds.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8 || has_sep) {
-                const auto &st_att = has_sep ? *sep_stencil : ds;
-                uint32_t sl = 0u, ss = 0u;
-                extract_stencil_actions(ds, sl, ss);
-                if (sl == NM_LOAD_ACTION_CLEAR && att_stores(ss)) {
-                    const uint32_t svals[4] = {rp.stencil_clear_value & 0xFFu, 0u, 0u, 0u};
-                    st = emit_a650_blit_clear(writer, st_att, plan.stencil_gmem_offset, rp.sample_count,
-                                              0x9u, Aspect::Stencil, svals, clr.x0, clr.y0, clr.x2, clr.y2);
-                    if (st != NM_EMIT_OK) return st;
-                    emitted_uncond_clear = true;
-                }
-            }
-        }
-
-        /* (2) Mesa A6XX CP_REG_TEST on VSC_CHANNEL_VISIBILITY(pipe) + CP_COND_REG_EXEC(PRED_TEST). */
-        const uint32_t px = tx / vsc->pipe_w, py = ty / vsc->pipe_h;
-        const uint32_t pipe = py * vsc->pipe_count_x + px;
-        const uint32_t lx = tx % vsc->pipe_w, ly = ty % vsc->pipe_h;
-        const uint32_t last_w = ((plan.tile_count_x - 1u) % vsc->pipe_w) + 1u;
-        const uint32_t pw = (px + 1u == vsc->pipe_count_x) ? last_w : vsc->pipe_w;
-        const uint32_t slot = ly * pw + lx;
-        partial_cond_skip->pipe = pipe;
-        partial_cond_skip->slot = slot;
-
-        st = emit_gmem_a650_vsc_reg_test(writer, pipe, slot, /*skip_wfm=*/true);
-        if (st != NM_EMIT_OK) return st;
-        const uint32_t cond_hdr[2] = {CP_COND_REG_EXEC_0_MODE(PRED_TEST), 0u};
-        st = writer.emit_pkt7(CP_COND_REG_EXEC, cond_hdr, 2);
-        if (st != NM_EMIT_OK) return st;
-        const uint32_t cond_dw_idx = writer.word_count() - 1u;
-        const uint32_t cond_start_wc = writer.word_count();
-
-        /* (3) Conditionally emit LOADs & transient (DONT_CARE) CLEARs on non-empty tiles only. */
-        bool emitted_cond_ops = false;
-        for (uint32_t i = 0u; i < rp.color_count; ++i) {
-            const auto &ci = rp.colors[i];
-            if (ci.pixel_format == NM_FMT_NONE) continue;
-            if (ci.load_action == NM_LOAD_ACTION_LOAD) {
-                st = emit_a650_blit_load_store(writer, ci, plan.color_gmem_offset[i], rp.sample_count,
-                                               rp.sample_count, i, Aspect::Color, BLIT_EVENT_LOAD,
-                                               mem.x0, mem.y0, mem.x2, mem.y2);
-                if (st != NM_EMIT_OK) return st;
-                emitted_cond_ops = true;
-            } else if (ci.load_action == NM_LOAD_ACTION_CLEAR && !att_stores(ci.store_action)) {
-                uint32_t cvals[4]{};
-                nm_a740_pack_resolve_clear_color(ci.pixel_format, ci.clear_value, cvals);
-                st = emit_a650_blit_clear(writer, ci, plan.color_gmem_offset[i], rp.sample_count,
-                                          i, Aspect::Color, cvals, clr.x0, clr.y0, clr.x2, clr.y2);
-                if (st != NM_EMIT_OK) return st;
-                emitted_cond_ops = true;
-            }
-        }
-        if (rp.has_depth_stencil) {
-            const auto &ds = rp.depth_stencil;
-            const bool s8_only = (ds.pixel_format == NM_FMT_STENCIL8);
-            const bool has_sep = ((ds.flags & NM_ATT_FLAG_HAS_SEPARATE_STENCIL) != 0u);
-            if (!s8_only) {
-                if (ds.load_action == NM_LOAD_ACTION_LOAD) {
-                    st = emit_a650_blit_load_store(writer, ds, plan.depth_gmem_offset, rp.sample_count,
-                                                   rp.sample_count, 0x8u, Aspect::Depth, BLIT_EVENT_LOAD,
-                                                   mem.x0, mem.y0, mem.x2, mem.y2);
-                    if (st != NM_EMIT_OK) return st;
-                    emitted_cond_ops = true;
-                } else if (ds.load_action == NM_LOAD_ACTION_CLEAR && !att_stores(ds.store_action)) {
-                    uint32_t dvals[4]{};
-                    nm_a740_pack_resolve_clear_color(ds.pixel_format, ds.clear_value, dvals);
-                    st = emit_a650_blit_clear(writer, ds, plan.depth_gmem_offset, rp.sample_count,
-                                              0x8u, Aspect::Depth, dvals, clr.x0, clr.y0, clr.x2, clr.y2);
-                    if (st != NM_EMIT_OK) return st;
-                    emitted_cond_ops = true;
-                }
-            }
-            if (s8_only || ds.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8 || has_sep) {
-                const auto &st_att = has_sep ? *sep_stencil : ds;
-                uint32_t sl = 0u, ss = 0u;
-                extract_stencil_actions(ds, sl, ss);
-                if (sl == NM_LOAD_ACTION_LOAD) {
-                    st = emit_a650_blit_load_store(writer, st_att, plan.stencil_gmem_offset, rp.sample_count,
-                                                   rp.sample_count, 0x9u, Aspect::Stencil, BLIT_EVENT_LOAD,
-                                                   mem.x0, mem.y0, mem.x2, mem.y2);
-                    if (st != NM_EMIT_OK) return st;
-                    emitted_cond_ops = true;
-                } else if (sl == NM_LOAD_ACTION_CLEAR && !att_stores(ss)) {
-                    const uint32_t svals[4] = {rp.stencil_clear_value & 0xFFu, 0u, 0u, 0u};
-                    st = emit_a650_blit_clear(writer, st_att, plan.stencil_gmem_offset, rp.sample_count,
-                                              0x9u, Aspect::Stencil, svals, clr.x0, clr.y0, clr.x2, clr.y2);
-                    if (st != NM_EMIT_OK) return st;
-                    emitted_cond_ops = true;
-                }
-            }
-        }
-        if (fb_fetch_tex_count > 0u && !skip_fb_tile_begin_sync) {
-            if (emitted_uncond_clear || emitted_cond_ops) {
-                st = emit_a6_event(writer, PC_CCU_RESOLVE_TS, true);
-                if (st != NM_EMIT_OK) return st;
-                st = writer.emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
-                if (st != NM_EMIT_OK) return st;
-            }
-            st = emit_a6_event(writer, CACHE_INVALIDATE, false);
-            if (st != NM_EMIT_OK) return st;
-            st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
-            if (st != NM_EMIT_OK) return st;
-            if (emit_fb_fetch_load) {
-                st = writer.emit_fs_tex_indirect_load(fb_fetch_desc_off, fb_fetch_tex_count);
-                if (st != NM_EMIT_OK) return st;
-            }
-        }
-        if (disable_sample_counter) {
-            st = writer.emit_reg32(A6XX_RB_SAMPLE_COUNTER_CNTL(.disable = false));
-            if (st != NM_EMIT_OK) return st;
-        }
-        if (sPartialSkipNoBody) {
-            writer.patch_word(cond_dw_idx, writer.word_count() - cond_start_wc);
-            partial_cond_skip->cond_dwords_idx = UINT32_MAX;
-            partial_cond_skip->cond_start_wc = 0u;
-            if (dynamic_reset_mask != 0u) {
-                st = emit_metal_default_dynamic_state(writer, rp.render_width, rp.render_height, dynamic_reset_mask);
-                if (st != NM_EMIT_OK) return st;
-            }
-        } else {
-            if (dynamic_reset_mask != 0u) {
-                st = emit_metal_default_dynamic_state(writer, rp.render_width, rp.render_height, dynamic_reset_mask);
-                if (st != NM_EMIT_OK) return st;
-            }
-            partial_cond_skip->cond_dwords_idx = cond_dw_idx;
-            partial_cond_skip->cond_start_wc = cond_start_wc;
-        }
-        return NM_EMIT_OK;
     }
 
     auto needs_unaligned_preload = [&](const NmRenderPassAttachmentDesc &att,
@@ -2082,42 +1915,23 @@ NmEmitStatus emit_gmem_a650_tile_end_mrt(IbWriter &writer,
                                          const NmA740GmemClipRect *clip,
                                          bool hw_vsc_active,
                                          bool disable_sample_counter,
-                                         const NmRenderPassAttachmentDesc *sep_stencil,
-                                         NmGmemTileCondSkip *partial_cond_skip) {
+                                         const NmRenderPassAttachmentDesc *sep_stencil) {
     if (clip != nullptr && resolve_mask != 0u) return NM_EMIT_ERR_INVALID_ARGUMENT;
     Rects rects{};
     if (!compute_rects(rp, plan, clip, rects)) return NM_EMIT_ERR_INVALID_ARGUMENT;
     const auto &mem = rects.mem;
 
     NmEmitStatus st = NM_EMIT_OK;
-    if (partial_cond_skip != nullptr && partial_cond_skip->cond_dwords_idx != UINT32_MAX) {
-        st = writer.emit_disable_all_draw_states();
+    if (hw_vsc_active) {
+        const uint32_t m_eod = pack_marker(RM6_BIN_END_OF_DRAWS, true);
+        st = writer.emit_pkt7(CP_SET_MARKER, &m_eod, 1);
         if (st != NM_EMIT_OK) return st;
-        const uint32_t cur_wc = writer.word_count();
-        if (cur_wc >= partial_cond_skip->cond_start_wc) {
-            writer.patch_word(partial_cond_skip->cond_dwords_idx, cur_wc - partial_cond_skip->cond_start_wc);
-        }
-        partial_cond_skip->cond_dwords_idx = UINT32_MAX;
-        if (hw_vsc_active) {
-            const uint32_t m_eod = pack_marker(RM6_BIN_END_OF_DRAWS, true);
-            st = writer.emit_pkt7(CP_SET_MARKER, &m_eod, 1);
-            if (st != NM_EMIT_OK) return st;
-            const uint32_t vis_on = 1u;
-            st = writer.emit_pkt7(CP_SET_VISIBILITY_OVERRIDE, &vis_on, 1);
-            if (st != NM_EMIT_OK) return st;
-        }
-    } else {
-        if (hw_vsc_active) {
-            const uint32_t m_eod = pack_marker(RM6_BIN_END_OF_DRAWS, true);
-            st = writer.emit_pkt7(CP_SET_MARKER, &m_eod, 1);
-            if (st != NM_EMIT_OK) return st;
-            const uint32_t vis_on = 1u;
-            st = writer.emit_pkt7(CP_SET_VISIBILITY_OVERRIDE, &vis_on, 1);
-            if (st != NM_EMIT_OK) return st;
-        }
-        st = writer.emit_disable_all_draw_states();
+        const uint32_t vis_on = 1u;
+        st = writer.emit_pkt7(CP_SET_VISIBILITY_OVERRIDE, &vis_on, 1);
         if (st != NM_EMIT_OK) return st;
     }
+    st = writer.emit_disable_all_draw_states();
+    if (st != NM_EMIT_OK) return st;
     if (disable_sample_counter) {
         st = writer.emit_reg32(A6XX_RB_SAMPLE_COUNTER_CNTL(.disable = true));
         if (st != NM_EMIT_OK) return st;
@@ -2126,104 +1940,6 @@ NmEmitStatus emit_gmem_a650_tile_end_mrt(IbWriter &writer,
     const uint32_t m_resolve = pack_marker(RM6_BIN_RESOLVE, true);
     st = writer.emit_pkt7(CP_SET_MARKER, &m_resolve, 1);
     if (st != NM_EMIT_OK) return st;
-
-    if (partial_cond_skip != nullptr) {
-        auto att_stores = [](uint32_t store_act) -> bool {
-            return store_act == NM_STORE_ACTION_STORE ||
-                   store_act == NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE;
-        };
-        bool has_cond_store = false;
-        for (uint32_t i = 0u; i < rp.color_count; ++i) {
-            const auto &ci = rp.colors[i];
-            if (ci.pixel_format == NM_FMT_NONE || !att_stores(ci.store_action)) continue;
-            if (ci.load_action == NM_LOAD_ACTION_CLEAR) {
-                st = emit_a650_blit_load_store(writer, ci, plan.color_gmem_offset[i], rp.sample_count,
-                                               rp.sample_count, i, Aspect::Color, BLIT_EVENT_STORE,
-                                               mem.x0, mem.y0, mem.x2, mem.y2);
-                if (st != NM_EMIT_OK) return st;
-            } else {
-                has_cond_store = true;
-            }
-        }
-        if (rp.has_depth_stencil) {
-            const auto &ds = rp.depth_stencil;
-            const bool s8_only = (ds.pixel_format == NM_FMT_STENCIL8);
-            const bool has_sep = ((ds.flags & NM_ATT_FLAG_HAS_SEPARATE_STENCIL) != 0u);
-            if (has_sep && (!sep_stencil || s8_only)) return NM_EMIT_ERR_INVALID_ARGUMENT;
-            if (!s8_only && ds.store_action == NM_STORE_ACTION_STORE) {
-                if (ds.load_action == NM_LOAD_ACTION_CLEAR) {
-                    st = emit_a650_blit_load_store(writer, ds, plan.depth_gmem_offset, rp.sample_count,
-                                                   rp.sample_count, 0x8u, Aspect::Depth, BLIT_EVENT_STORE,
-                                                   mem.x0, mem.y0, mem.x2, mem.y2);
-                    if (st != NM_EMIT_OK) return st;
-                } else {
-                    has_cond_store = true;
-                }
-            }
-            if (s8_only || ds.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8 || has_sep) {
-                const auto &st_att = has_sep ? *sep_stencil : ds;
-                uint32_t sl = 0u, ss = 0u;
-                extract_stencil_actions(ds, sl, ss);
-                if (ss == NM_STORE_ACTION_STORE) {
-                    if (sl == NM_LOAD_ACTION_CLEAR) {
-                        st = emit_a650_blit_load_store(writer, st_att, plan.stencil_gmem_offset, rp.sample_count,
-                                                       rp.sample_count, 0x9u, Aspect::Stencil, BLIT_EVENT_STORE,
-                                                       mem.x0, mem.y0, mem.x2, mem.y2);
-                        if (st != NM_EMIT_OK) return st;
-                    } else {
-                        has_cond_store = true;
-                    }
-                }
-            }
-        }
-        if (has_cond_store) {
-            st = emit_gmem_a650_vsc_reg_test(writer, partial_cond_skip->pipe, partial_cond_skip->slot, /*skip_wfm=*/false);
-            if (st != NM_EMIT_OK) return st;
-            const uint32_t cond_hdr[2] = {CP_COND_REG_EXEC_0_MODE(PRED_TEST), 0u};
-            st = writer.emit_pkt7(CP_COND_REG_EXEC, cond_hdr, 2);
-            if (st != NM_EMIT_OK) return st;
-            const uint32_t cs_dw_idx = writer.word_count() - 1u;
-            const uint32_t cs_start_wc = writer.word_count();
-            for (uint32_t i = 0u; i < rp.color_count; ++i) {
-                const auto &ci = rp.colors[i];
-                if (ci.pixel_format == NM_FMT_NONE || !att_stores(ci.store_action) ||
-                    ci.load_action == NM_LOAD_ACTION_CLEAR) continue;
-                st = emit_a650_blit_load_store(writer, ci, plan.color_gmem_offset[i], rp.sample_count,
-                                               rp.sample_count, i, Aspect::Color, BLIT_EVENT_STORE,
-                                               mem.x0, mem.y0, mem.x2, mem.y2);
-                if (st != NM_EMIT_OK) return st;
-            }
-            if (rp.has_depth_stencil) {
-                const auto &ds = rp.depth_stencil;
-                const bool s8_only = (ds.pixel_format == NM_FMT_STENCIL8);
-                const bool has_sep = ((ds.flags & NM_ATT_FLAG_HAS_SEPARATE_STENCIL) != 0u);
-                if (!s8_only && ds.store_action == NM_STORE_ACTION_STORE &&
-                    ds.load_action != NM_LOAD_ACTION_CLEAR) {
-                    st = emit_a650_blit_load_store(writer, ds, plan.depth_gmem_offset, rp.sample_count,
-                                                   rp.sample_count, 0x8u, Aspect::Depth, BLIT_EVENT_STORE,
-                                                   mem.x0, mem.y0, mem.x2, mem.y2);
-                    if (st != NM_EMIT_OK) return st;
-                }
-                if (s8_only || ds.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8 || has_sep) {
-                    const auto &st_att = has_sep ? *sep_stencil : ds;
-                    uint32_t sl = 0u, ss = 0u;
-                    extract_stencil_actions(ds, sl, ss);
-                    if (ss == NM_STORE_ACTION_STORE && sl != NM_LOAD_ACTION_CLEAR) {
-                        st = emit_a650_blit_load_store(writer, st_att, plan.stencil_gmem_offset, rp.sample_count,
-                                                       rp.sample_count, 0x9u, Aspect::Stencil, BLIT_EVENT_STORE,
-                                                       mem.x0, mem.y0, mem.x2, mem.y2);
-                        if (st != NM_EMIT_OK) return st;
-                    }
-                }
-            }
-            writer.patch_word(cs_dw_idx, writer.word_count() - cs_start_wc);
-        }
-        /* A6XX has no CONCURRENT_RESOLVE_MODE_2: always WFI before RM6_BIN_RENDER_END (fd6_gmem.cc:1979). */
-        st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
-        if (st != NM_EMIT_OK) return st;
-        const uint32_t m_end = pack_marker(RM6_BIN_RENDER_END, false);
-        return writer.emit_pkt7(CP_SET_MARKER, &m_end, 1);
-    }
 
     uint32_t cp_blit_store_mask = 0u;
     uint32_t cp_blit_resolve_mask = 0u;

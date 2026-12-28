@@ -278,6 +278,7 @@ unsafe extern "C" {
         max_probes: u32,
         out_saw_candidate: *mut u32,
     ) -> u32;
+    fn nm_pm4_a650_set_seqno_scratch(seqno_dummy_va: u64);
 }
 
 #[repr(C)]
@@ -575,6 +576,8 @@ struct DeviceInner {
     profile_ts_bo: Option<(u64, NmResourceToken, u64, usize, u64)>,
     /// Non-blocking hardware-timestamp-guided GMEM promoter for large LINEAR FB-fetch passes.
     linear_fb_adapt: LinearFbAdaptTracker,
+    /// Persistent 4 KiB zeroed sink BO for Adreno 650v2 (A6XX) CP_EVENT_WRITE *_TS events.
+    a650_seqno_bo: Option<(u64, NmResourceToken, u64)>,
     /// Freed BO `(va, size_bytes)` ranges pending cross-pass LRZ slot invalidation in Phase 2.
     pending_lrz_invalidations: Vec<(u64, u64)>,
     /// Bounded diagnostic detail string for the most recent failed FFI call on this device.
@@ -783,6 +786,9 @@ impl Drop for DeviceInner {
             let _ = self.backend.free_bo(tok);
         }
         if let Some((_, tok, _, _)) = self.linear_fb_adapt.probe_bo.take() {
+            let _ = self.backend.free_bo(tok);
+        }
+        if let Some((_, tok, _)) = self.a650_seqno_bo.take() {
             let _ = self.backend.free_bo(tok);
         }
     }
@@ -1852,6 +1858,7 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
             pending_vsc_bo_frees: Vec::new(),
             profile_ts_bo: None,
             linear_fb_adapt: LinearFbAdaptTracker::default(),
+            a650_seqno_bo: None,
             pending_lrz_invalidations: Vec::new(),
             last_error: String::new(),
             pools,
@@ -10802,7 +10809,7 @@ fn batch_commit_impl(
         } else {
             None
         };
-        let (as_gen, mut opt_prepared, mut bl_cpu_ptrs, lrz_scratch_va, lrz_scratch_bytes, lrz_reset_tracker, lrz_invals, vsc_bo_va, vsc_bo_bytes, prof_ts_va, prof_ts_cpu, prof_ts_tok, prof_from_trigger, prof_want_ctrs, prof_trigger_path, fb_adapt_cfg) = {
+        let (as_gen, mut opt_prepared, mut bl_cpu_ptrs, lrz_scratch_va, lrz_scratch_bytes, lrz_reset_tracker, lrz_invals, vsc_bo_va, vsc_bo_bytes, prof_ts_va, prof_ts_cpu, prof_ts_tok, prof_from_trigger, prof_want_ctrs, prof_trigger_path, fb_adapt_cfg, a650_seqno_va) = {
             let Ok(mut g) = d.inner.lock() else {
                 if let Some(s) = opt_scratch.take() {
                     d.checkin_prepare_scratch(s);
@@ -11348,6 +11355,56 @@ fn batch_commit_impl(
                     }
                 }
             }
+            let a650_seqno_va: u64 = if d.chip_id == 0x0605_0002u32 {
+                if let Some((bo_gen, _, va)) = g.a650_seqno_bo {
+                    if bo_gen == as_gen && va != 0 {
+                        va
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+            let a650_seqno_va: u64 = if d.chip_id == 0x0605_0002u32 && a650_seqno_va == 0 {
+                if let Some((_, old_tok, _)) = g.a650_seqno_bo.take() {
+                    let _ = g.backend.free_bo(old_tok);
+                }
+                const A650_SEQNO_BO_BYTES: u64 = 4096;
+                let req = ResourceAllocRequest {
+                    kind: ResourceKind::Buffer as u16,
+                    size_bytes: A650_SEQNO_BO_BYTES,
+                    align_bytes: 4096,
+                    layout: ImageLayout::Linear as u16,
+                    pixel_format: 0,
+                    width: A650_SEQNO_BO_BYTES as u32,
+                    height: 1,
+                    stride_bytes: A650_SEQNO_BO_BYTES as u32,
+                    visibility: NmVisibilityContract {
+                        coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                        cpu_access_mask: 3,
+                        gpu_access_mask: 3,
+                        capability_flags: 0,
+                    },
+                    external_handle: None,
+                };
+                let mut new_va = 0u64;
+                if let Ok(desc) = g.backend.allocate_or_import(&req) {
+                    if let Some((ptr, len)) = g.backend.bo_cpu_ptr(desc.token) {
+                        if !ptr.is_null() && len >= A650_SEQNO_BO_BYTES as usize {
+                            unsafe { core::ptr::write_bytes(ptr, 0, A650_SEQNO_BO_BYTES as usize); }
+                        }
+                    }
+                    let _ = g.backend.make_gpu_visible(desc.token);
+                    new_va = desc.gpu_addr.va;
+                    g.a650_seqno_bo = Some((as_gen, desc.token, new_va));
+                }
+                new_va
+            } else {
+                a650_seqno_va
+            };
             let fb_adapt_cfg: ([u64; 16], u32, [u64; 16], u32, u64) = {
                 #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
                 {
@@ -11444,7 +11501,7 @@ fn batch_commit_impl(
             if vsc_va != 0 {
                 g.vsc_commit_pins = g.vsc_commit_pins.saturating_add(1);
             }
-            (as_gen, opt_prepared, bl_cpu_ptrs, lrz_va, lrz_bytes, lrz_reset, lrz_invals, vsc_va, vsc_bytes, prof_va, prof_cpu, prof_tok, prof_from_trigger, prof_want_ctrs, prof_trigger_path, fb_adapt_cfg)
+            (as_gen, opt_prepared, bl_cpu_ptrs, lrz_va, lrz_bytes, lrz_reset, lrz_invals, vsc_va, vsc_bytes, prof_va, prof_cpu, prof_tok, prof_from_trigger, prof_want_ctrs, prof_trigger_path, fb_adapt_cfg, a650_seqno_va)
         };
         struct LrzCommitPin<'a> {
             inner: &'a std::sync::Mutex<DeviceInner>,
@@ -11794,6 +11851,7 @@ fn batch_commit_impl(
                 unsafe { nm_pm4_a740_profile_arm(prof_ts_va, arm_slots); }
             }
             unsafe {
+                nm_pm4_a650_set_seqno_scratch(a650_seqno_va);
                 nm_pm4_a740_linear_fb_adapt_arm(
                     fb_adapt_cfg.0.as_ptr(),
                     fb_adapt_cfg.1,
@@ -11823,6 +11881,7 @@ fn batch_commit_impl(
                     )
                 }
             };
+            unsafe { nm_pm4_a650_set_seqno_scratch(0); }
             if rc != 0 {
                 unsafe {
                     nm_pm4_a740_linear_fb_adapt_take(core::ptr::null_mut(), 0, core::ptr::null_mut());

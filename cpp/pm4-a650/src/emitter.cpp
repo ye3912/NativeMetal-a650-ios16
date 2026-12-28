@@ -7131,16 +7131,12 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                         const uint32_t last_w = ((plan.tile_count_x - 1u) % vsc_plan.pipe_w) + 1u;
                                         const uint32_t pw = (px + 1u == vsc_plan.pipe_count_x) ? last_w : vsc_plan.pipe_w;
                                         const uint32_t slot = local_y * pw + local_x;
-                                        if (writer.is_a650()) {
-                                            st = emit_gmem_a650_vsc_reg_test(writer, pipe, slot, /*skip_wfm=*/false);
-                                        } else {
-                                            const uint32_t reg_test =
-                                                A6XX_CP_REG_TEST_0_SCRATCH_MEM_OFFSET(pipe) |
-                                                A6XX_CP_REG_TEST_0_SOURCE(SOURCE_SCRATCH_MEM) |
-                                                A6XX_CP_REG_TEST_0_BIT(slot) |
-                                                A6XX_CP_REG_TEST_0_SKIP_WAIT_FOR_ME;
-                                            st = writer.emit_pkt7(CP_REG_TEST, &reg_test, 1);
-                                        }
+                                        const uint32_t reg_test =
+                                            A6XX_CP_REG_TEST_0_SCRATCH_MEM_OFFSET(pipe) |
+                                            A6XX_CP_REG_TEST_0_SOURCE(SOURCE_SCRATCH_MEM) |
+                                            A6XX_CP_REG_TEST_0_BIT(slot) |
+                                            A6XX_CP_REG_TEST_0_SKIP_WAIT_FOR_ME;
+                                        st = writer.emit_pkt7(CP_REG_TEST, &reg_test, 1);
                                         if (st != NM_EMIT_OK) return st;
                                         const uint32_t cond_hdr[2] = {
                                             CP_COND_REG_EXEC_0_MODE(PRED_TEST),
@@ -7194,8 +7190,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                                                     run_hw_vsc ? &vsc_plan : nullptr,
                                                                     gmem_has_oq, sep_stencil_ptr,
                                                                     defer_fb_tile_begin_sync,
-                                                                    gmem_pass_uses_cp_blit || true,
-                                                                    partial_skip_ptr)
+                                                                    gmem_pass_uses_cp_blit || true)
                                         : emit_gmem_tile_begin(writer, rp, plan, tx, ty,
                                                                cur_reset_mask,
                                                                fb_desc_word_offset, gmem_fb_tex_count,
@@ -7239,8 +7234,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                     }
                                     st = writer.is_a650()
                                         ? emit_gmem_a650_tile_end_mrt(writer, rp, plan, resolve_colors, resolve_mask,
-                                                                      tile_clip, run_hw_vsc, gmem_has_oq, sep_stencil_ptr,
-                                                                      partial_skip_ptr)
+                                                                      tile_clip, run_hw_vsc, gmem_has_oq, sep_stencil_ptr)
                                         : emit_gmem_tile_end_mrt(writer, rp, plan, resolve_colors, resolve_mask,
                                                                  tile_clip, run_hw_vsc, gmem_has_oq, sep_stencil_ptr,
                                                                  gmem_fb_tex_count > 0u, partial_skip_ptr);
