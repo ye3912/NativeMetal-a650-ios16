@@ -2379,11 +2379,19 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
     }
     st = emit_ev7(LRZ_CACHE_INVALIDATE);
     if (st != NM_EMIT_OK) return st;
+    static const bool s_a650_split_prologue_wfi = []() {
+        const char *e = std::getenv("NM_A650_SPLIT_PROLOGUE_WFI");
+        return e && e[0] != '\0' && e[0] != '0';
+    }();
+    const bool coalesce_prologue_wfi =
+        is_a650() && !present_only_ && !s_a650_split_prologue_wfi;
     if (!fast_prologue) {
         st = emit_ev7(CACHE_INVALIDATE7);
         if (st != NM_EMIT_OK) return st;
-        st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
-        if (st != NM_EMIT_OK) return st;
+        if (!coalesce_prologue_wfi) {
+            st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+            if (st != NM_EMIT_OK) return st;
+        }
     }
     dirty_domains_ = 0u;
     ccu_color_multi_mrt_or_layered_ = false;

@@ -1,0 +1,316 @@
+--- a/src/freedreno/ir3/ir3_context.h
++++ b/src/freedreno/ir3/ir3_context.h
+@@ -52,6 +52,7 @@
+    struct ir3_block *in_block; /* block created for shader inputs */
+ 
+    nir_function_impl *impl;
++   bool in_preamble;
+ 
+    /* For fragment shaders, varyings are not actual shader inputs,
+     * instead the hw passes a ij coord which is used with
+--- a/src/freedreno/ir3/ir3_compiler_nir.c
++++ b/src/freedreno/ir3/ir3_compiler_nir.c
+@@ -562,6 +562,86 @@
+    return true;
+ }
+ 
++static bool
++ir3_cf_list_early_preamble_ok(struct exec_list *cf_list)
++{
++   foreach_list_typed (nir_cf_node, node, node, cf_list) {
++      switch (node->type) {
++      case nir_cf_node_block: {
++         nir_block *blk = nir_cf_node_as_block(node);
++         nir_foreach_instr (instr, blk) {
++            if (instr->type == nir_instr_type_tex)
++               return false;
++            if (instr->type == nir_instr_type_intrinsic) {
++               const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++               switch (intr->intrinsic) {
++               /* Ops that emit GPRs / non-scalar loads or side effects disqualify
++                * early_preamble in ir3_legalize.c; keep those preambles on vector
++                * ALU to avoid vector<->shared mov + (ss) stalls. */
++               case nir_intrinsic_load_ssbo:
++               case nir_intrinsic_load_ssbo_ir3:
++               case nir_intrinsic_store_ssbo:
++               case nir_intrinsic_store_ssbo_ir3:
++               case nir_intrinsic_ssbo_atomic:
++               case nir_intrinsic_ssbo_atomic_swap:
++               case nir_intrinsic_get_ssbo_size:
++               case nir_intrinsic_image_load:
++               case nir_intrinsic_image_store:
++               case nir_intrinsic_image_atomic:
++               case nir_intrinsic_image_atomic_swap:
++               case nir_intrinsic_image_size:
++               case nir_intrinsic_bindless_image_load:
++               case nir_intrinsic_bindless_image_store:
++               case nir_intrinsic_bindless_image_atomic:
++               case nir_intrinsic_bindless_image_atomic_swap:
++               case nir_intrinsic_bindless_image_size:
++               case nir_intrinsic_load_global:
++               case nir_intrinsic_load_global_ir3:
++               case nir_intrinsic_load_global_constant:
++               case nir_intrinsic_store_global:
++               case nir_intrinsic_store_global_ir3:
++               case nir_intrinsic_load_shared:
++               case nir_intrinsic_store_shared:
++               case nir_intrinsic_load_input:
++               case nir_intrinsic_load_interpolated_input:
++               case nir_intrinsic_store_output:
++               case nir_intrinsic_load_scratch:
++               case nir_intrinsic_store_scratch:
++                  return false;
++               default:
++                  break;
++               }
++            }
++         }
++         break;
++      }
++      case nir_cf_node_if: {
++         nir_if *nif = nir_cf_node_as_if(node);
++         if (!ir3_cf_list_early_preamble_ok(&nif->then_list) ||
++             !ir3_cf_list_early_preamble_ok(&nif->else_list))
++            return false;
++         break;
++      }
++      case nir_cf_node_loop: {
++         nir_loop *nloop = nir_cf_node_as_loop(node);
++         if (!ir3_cf_list_early_preamble_ok(&nloop->body) ||
++             !ir3_cf_list_early_preamble_ok(&nloop->continue_list))
++            return false;
++         break;
++      }
++      default:
++         return false;
++      }
++   }
++   return true;
++}
++
++static inline bool
++ir3_use_salu(const struct ir3_context *ctx)
++{
++   return ctx->compiler->info->props.has_scalar_alu && ctx->in_preamble;
++}
++
+ static void
+ emit_alu(struct ir3_context *ctx, nir_alu_instr *alu)
+ {
+@@ -577,7 +657,7 @@
+    assert(dst_sz == 1 || ir3_supports_vectorized_nir_op(alu->op));
+ 
+    bool use_shared = !alu->def.divergent &&
+-      ctx->compiler->info->props.has_scalar_alu &&
++      ir3_use_salu(ctx) &&
+       /* it probably isn't worth emulating these with scalar-only ops */
+       alu->op != nir_op_udot_4x8_uadd &&
+       alu->op != nir_op_udot_4x8_uadd_sat &&
+@@ -1181,7 +1261,7 @@
+    assert(nir_intrinsic_base(intr) == 0);
+ 
+    unsigned ncomp = intr->num_components;
+-   bool use_shared = !intr->def.divergent && ctx->compiler->info->props.has_scalar_alu;
++   bool use_shared = !intr->def.divergent && ir3_use_salu(ctx);
+    struct ir3_instruction *offset =
+       ir3_get_src_shared(ctx, &intr->src[1], use_shared)[0];
+    struct ir3_instruction *idx =
+@@ -1216,7 +1296,7 @@
+ 
+    struct ir3_instruction *addr1 = ir3_create_addr1(&ctx->build, base);
+ 
+-   bool use_shared = ctx->compiler->info->props.has_scalar_alu;
++   bool use_shared = ir3_use_salu(ctx);
+    struct ir3_instruction *offset =
+       ir3_get_src_shared(ctx, &intr->src[1], use_shared)[0];
+    struct ir3_instruction *idx =
+@@ -2712,7 +2792,7 @@
+    struct ir3_builder *b = &ctx->build;
+    unsigned dest_components = nir_intrinsic_dest_components(conv);
+    bool use_shared = !conv->def.divergent &&
+-      ctx->compiler->info->props.has_scalar_alu;
++      ir3_use_salu(ctx);
+    struct ir3_instruction *const *input_src =
+       ir3_get_src_shared(ctx, &conv->src[0], use_shared);
+ 
+@@ -2838,7 +2918,7 @@
+          }
+          create_rpt = true;
+       } else {
+-         src = ctx->compiler->info->props.has_scalar_alu ?
++         src = ir3_use_salu(ctx) ?
+             ir3_get_src_maybe_shared(ctx, &intr->src[0]) :
+             ir3_get_src(ctx, &intr->src[0]);
+          for (int i = 0; i < dest_components; i++) {
+@@ -2850,7 +2930,7 @@
+              * registers, manually make it shared. Optimizations can undo this if
+              * the user can't use shared regs.
+              */
+-            if (ctx->compiler->info->props.has_scalar_alu && !intr->def.divergent)
++            if (ir3_use_salu(ctx) && !intr->def.divergent)
+                dst[i]->dsts[0]->flags |= IR3_REG_SHARED;
+          }
+       }
+@@ -3452,7 +3532,7 @@
+ 
+       struct ir3_instruction *src =
+          ir3_create_collect(b, ir3_get_src_shared(ctx, &intr->src[0],
+-                                                  ctx->compiler->info->props.has_scalar_alu),
++                                                  ir3_use_salu(ctx)),
+                             components);
+       ir3_store_const(ctx->so, b, src, dst);
+       break;
+@@ -4291,7 +4371,7 @@
+       phi->phi.nphi = nphi;
+       phi->phi.comp = i;
+ 
+-      if (ctx->compiler->info->props.has_scalar_alu && !nphi->def.divergent)
++      if (ir3_use_salu(ctx) && !nphi->def.divergent)
+          phi->dsts[0]->flags |= IR3_REG_SHARED;
+ 
+       dst[i] = phi;
+@@ -4792,6 +4872,13 @@
+        * be ok.
+        */
+       ir3_SHPS(&ctx->build);
++      ctx->block->divergent_condition = nir_src_is_divergent(&nif->condition);
++      bool prev_in_preamble = ctx->in_preamble;
++      ctx->in_preamble = ir3_cf_list_early_preamble_ok(&nif->then_list);
++      emit_cf_list(ctx, &nif->then_list);
++      ctx->in_preamble = prev_in_preamble;
++      emit_cf_list(ctx, &nif->else_list);
++      return;
+    } else {
+       emit_conditional_branch(ctx, nif);
+    }
+--- a/src/freedreno/ir3/ir3_sched.c
++++ b/src/freedreno/ir3/ir3_sched.c
+@@ -12,6 +12,14 @@
+ #include "ir3.h"
+ #include "ir3_compiler.h"
+ 
++static _Thread_local int ir3_tight_sy_cap = 0;
++
++void ir3_sched_set_tight_sy_cap(int cap);
++void ir3_sched_set_tight_sy_cap(int cap)
++{
++   ir3_tight_sy_cap = (cap > 0) ? cap : 0;
++}
++
+ #if MESA_DEBUG
+ #define SCHED_DEBUG (ir3_shader_debug & IR3_DBG_SCHEDMSGS)
+ #else
+@@ -632,7 +640,8 @@
+     * and prevents unacceptably large increases in register pressure from too
+     * many outstanding texture instructions.
+     */
+-   if (ctx->sy_index - ctx->first_outstanding_sy_index >= 8 && is_sy_producer(instr))
++   int sy_cap = (ir3_tight_sy_cap > 0) ? ir3_tight_sy_cap : 8;
++   if (ctx->sy_index - ctx->first_outstanding_sy_index >= sy_cap && is_sy_producer(instr))
+       return true;
+ 
+    if (ctx->ss_index - ctx->first_outstanding_ss_index >= 8 && is_ss_producer(instr))
+--- a/src/freedreno/ir3/ir3_ra.c
++++ b/src/freedreno/ir3/ir3_ra.c
+@@ -359,6 +359,8 @@
+    struct ra_block_state *blocks;
+ 
+    bool merged_regs;
++   unsigned war_seq;
++   unsigned war_cooldown[RA_MAX_FILE_SIZE];
+ };
+ 
+ #define foreach_interval(interval, file)                                       \
+@@ -1336,30 +1338,38 @@
+    unsigned start = align(file->start, alignment);
+    if (start + size > file_size)
+       start = 0;
+-   unsigned candidate = start;
+-   do {
+-      bool is_available = true;
+-      for (unsigned i = 0; i < size; i++) {
+-         if (!BITSET_TEST(available, candidate + i)) {
+-            is_available = false;
+-            break;
++   bool try_avoid_war = (file == &ctx->full);
++   for (int pass = try_avoid_war ? 0 : 1; pass < 2; pass++) {
++      bool avoid_war = (pass == 0);
++      unsigned candidate = start;
++      do {
++         bool is_available = true;
++         for (unsigned i = 0; i < size; i++) {
++            if (!BITSET_TEST(available, candidate + i)) {
++               is_available = false;
++               break;
++            }
++            if (avoid_war && ctx->war_cooldown[candidate + i] > ctx->war_seq) {
++               is_available = false;
++               break;
++            }
+          }
+-      }
+ 
+-      if (is_available) {
+-         is_available =
+-            !check_dst_overlap(ctx, file, dst, candidate, candidate + size);
+-      }
++         if (is_available) {
++            is_available =
++               !check_dst_overlap(ctx, file, dst, candidate, candidate + size);
++         }
+ 
+-      if (is_available) {
+-         file->start = (candidate + size) % file_size;
+-         return candidate;
+-      }
++         if (is_available) {
++            file->start = (candidate + size) % file_size;
++            return candidate;
++         }
+ 
+-      candidate += alignment;
+-      if (candidate + size > file_size)
+-         candidate = 0;
+-   } while (candidate != start);
++         candidate += alignment;
++         if (candidate + size > file_size)
++            candidate = 0;
++      } while (candidate != start);
++   }
+ 
+    return (physreg_t)~0;
+ }
+@@ -1786,6 +1796,24 @@
+       assign_src(ctx, instr, src);
+    }
+ 
++   /* Track sources recently read by WAR-hazard producers (sam/mem/sfu/stc)
++    * so find_best_gap avoids clobbering them within the same occupancy cap.
++    */
++   if (!is_meta(instr)) {
++      ctx->war_seq++;
++      if (is_war_hazard_producer(instr)) {
++         unsigned cool_until = ctx->war_seq + 8u;
++         ra_foreach_src (src, instr) {
++            if (ra_get_file(ctx, src) == &ctx->full) {
++               physreg_t pr = ra_reg_get_physreg(src);
++               unsigned sz = reg_size(src);
++               for (unsigned i = 0; i < sz && pr + i < RA_MAX_FILE_SIZE; i++)
++                  ctx->war_cooldown[pr + i] = cool_until;
++            }
++         }
++      }
++   }
++
+    /* Now finally insert the destination into the map. */
+    ra_foreach_dst (dst, instr) {
+       insert_dst(ctx, dst);
+@@ -2384,6 +2412,8 @@
+       ctx->full.start = 0;
+       ctx->half.start = 0;
+       ctx->shared.start = 0;
++      ctx->war_seq = 0;
++      memset(ctx->war_cooldown, 0, sizeof(ctx->war_cooldown));
+ 
+       /* However, make sure the file start accounts for defs that are
+        * live-through the preamble (inputs and tex prefetches). If not, this

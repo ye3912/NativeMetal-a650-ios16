@@ -5831,7 +5831,7 @@ bool run_frontend_nir_passes(nir_shader *nir, std::string &budget_err,
     peephole_opts.indirect_load_ok = true;
     static const bool s_peephole_exp_alu = []() {
         const char *e = std::getenv("NM_AIR_PEEPHOLE_EXPENSIVE_ALU");
-        return !e || !e[0] || e[0] != '0';
+        return e && e[0] != '\0' && e[0] != '0';
     }();
     peephole_opts.expensive_alu_ok = s_peephole_exp_alu;
     peephole_opts.discard_ok = (nir->info.stage == MESA_SHADER_FRAGMENT) && !s_no_early_discard;

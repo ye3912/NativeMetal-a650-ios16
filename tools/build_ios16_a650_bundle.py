@@ -78,6 +78,17 @@ def build_mesa_ios16(mesa_src: Path, mesa_build: Path, sdk: str) -> None:
         print("Reusing existing Mesa iOS 16 build:", mesa_build, flush=True)
         return
 
+    ir3_patch = Path(__file__).resolve().parent.parent / "patches" / "mesa-85fda-ir3-a650.patch"
+    if ir3_patch.is_file():
+        rev = subprocess.run(["git", "-C", str(mesa_src), "apply", "--reverse", "--check", str(ir3_patch)],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if rev.returncode != 0:
+            run(["git", "-C", str(mesa_src), "apply", "--check", str(ir3_patch)])
+            run(["git", "-C", str(mesa_src), "apply", str(ir3_patch)])
+            print("Applied Mesa ir3 A650 patch:", ir3_patch.name, flush=True)
+        else:
+            print("Mesa ir3 A650 patch already applied:", ir3_patch.name, flush=True)
+
     # Force full libnir.a even when no gallium/vulkan driver is enabled on Darwin
     # (otherwise meson sets with_gfx_compute=false and compiles only nir_stub.c).
     nir_meson = mesa_src / "src/compiler/nir/meson.build"
