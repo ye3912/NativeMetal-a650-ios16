@@ -2770,6 +2770,14 @@ private:
         }
     }
 
+    uint32_t exact_int_bit_width(uint32_t tid) const {
+        if (tid >= cur_mod_->types.size()) return 0u;
+        const AirType &t = cur_mod_->types[tid];
+        if (t.kind == TypeKind::Vector) return exact_int_bit_width(t.elem_type);
+        if (t.kind != TypeKind::Integer || t.bit_width == 0u || t.bit_width > 64u) return 0u;
+        return t.bit_width;
+    }
+
     bool is_fp_type(uint32_t tid) const {
         if (tid >= cur_mod_->types.size()) return false;
         const AirType &t = cur_mod_->types[tid];
@@ -6377,14 +6385,35 @@ private:
                 if (dbs == 1) out.ssa = (sbs == 1) ? s : nir_i2b(&b_, nir_iand_imm(&b_, s, 1));
                 else if (sbs == 1) out.ssa = nir_b2iN(&b_, s, dbs);
                 else out.ssa = nir_u2uN(&b_, s, dbs);
+                if (dbs > 1u) {
+                    const uint32_t ebw = exact_int_bit_width(dst_tid);
+                    if (ebw > 1u && ebw < dbs) {
+                        out.ssa = nir_iand_imm(&b_, out.ssa, mask_for_bits(ebw));
+                    }
+                }
                 return true;
             case 1: // ZExt
                 if (sbs == 1) out.ssa = nir_b2iN(&b_, s, dbs);
-                else out.ssa = nir_u2uN(&b_, s, dbs);
+                else {
+                    const uint32_t sbw = exact_int_bit_width(src.type_id);
+                    if (sbw > 1u && sbw < sbs) {
+                        s = nir_iand_imm(&b_, s, mask_for_bits(sbw));
+                    }
+                    out.ssa = nir_u2uN(&b_, s, dbs);
+                }
                 return true;
             case 2: // SExt
                 if (sbs == 1) out.ssa = nir_bcsel(&b_, s, nir_imm_intN_t(&b_, ~uint64_t(0), dbs), nir_imm_intN_t(&b_, 0, dbs));
-                else out.ssa = nir_i2iN(&b_, s, dbs);
+                else {
+                    const uint32_t sbw = exact_int_bit_width(src.type_id);
+                    if (sbw > 1u && sbw < sbs) {
+                        const uint32_t sh = dbs - sbw;
+                        nir_def *w = (sbs == dbs) ? s : nir_u2uN(&b_, s, dbs);
+                        out.ssa = nir_ishr_imm(&b_, nir_ishl_imm(&b_, w, sh), sh);
+                    } else {
+                        out.ssa = nir_i2iN(&b_, s, dbs);
+                    }
+                }
                 return true;
             case 3: // FPToUI
                 out.ssa = nir_f2uN(&b_, src_is_bf16 ? bf16_to_f32(s) : s, dbs);
@@ -14737,11 +14766,12 @@ private:
                         have_const_sv = true;
                     }
                 }
+                const uint32_t sw_ebw = exact_int_bit_width(sv.type_id);
+                const uint64_t sw_mask = mask_for_bits((sw_ebw > 0u && sw_ebw < sval->bit_size) ? sw_ebw : sval->bit_size);
                 if (have_const_sv) {
                     uint32_t target = term->br_false_bb;
-                    const uint64_t sm = mask_for_bits(sval->bit_size);
                     for (const auto &sc : term->sw_cases) {
-                        if ((sc.val & sm) == (const_sv & sm)) {
+                        if ((sc.val & sw_mask) == (const_sv & sw_mask)) {
                             target = sc.bb_idx;
                             break;
                         }
@@ -14752,6 +14782,7 @@ private:
                     }
                     return emit_edge_transition(target, dag_mode);
                 }
+                nir_def *cmp_sw_val = (sw_ebw > 0u && sw_ebw < sval->bit_size) ? nir_iand_imm(&b_, sval, sw_mask) : sval;
                 std::vector<nir_if *> sw_ifs;
                 bool ok = true;
                 for (const auto &sc : term->sw_cases) {
@@ -14759,7 +14790,7 @@ private:
                         live_bb[sc.bb_idx] = 1;
                         bb_is_dynamic[sc.bb_idx] = 1;
                     }
-                    nir_if *sif = nir_push_if(&b_, nir_ieq_imm(&b_, sval, static_cast<int64_t>(sc.val)));
+                    nir_if *sif = nir_push_if(&b_, nir_ieq_imm(&b_, cmp_sw_val, static_cast<int64_t>(sc.val & sw_mask)));
                     sw_ifs.push_back(sif);
                     if (ok) ok = emit_edge_transition(sc.bb_idx, dag_mode);
                     nir_push_else(&b_, sif);
@@ -14913,38 +14944,18 @@ private:
                 const char *e = std::getenv("NM_AIR_DISABLE_STRUCT_TAIL");
                 return e && e[0] != '\0' && e[0] != '0';
             }();
-            static const bool s_no_struct_dup_leaf = []() {
-                const char *e = std::getenv("NM_AIR_NO_STRUCT_DUP_LEAF");
-                return s_disable_struct_tail || (e && e[0] != '\0' && e[0] != '0');
-            }();
-            static const bool s_no_struct_extexit = []() {
-                const char *e = std::getenv("NM_AIR_NO_STRUCT_EXTEXIT");
-                return s_disable_struct_tail || (e && e[0] != '\0' && e[0] != '0');
-            }();
-            static const bool s_no_struct_hammock = []() {
-                const char *e = std::getenv("NM_AIR_NO_STRUCT_HAMMOCK");
-                return s_disable_struct_tail || (e && e[0] != '\0' && e[0] != '0');
-            }();
-            static const bool s_no_struct_mstop = []() {
-                const char *e = std::getenv("NM_AIR_NO_STRUCT_MSTOP");
-                return s_disable_struct_tail || (e && e[0] != '\0' && e[0] != '0');
-            }();
-            static const bool s_no_struct_tri = []() {
-                const char *e = std::getenv("NM_AIR_NO_STRUCT_TRI");
-                return s_disable_struct_tail || (e && e[0] != '\0' && e[0] != '0');
-            }();
 
             auto is_dup_leaf = [&](uint32_t x, uint32_t stop) -> bool {
                 if (x >= nsn || snodes[x].is_loop) return false;
                 if (sn_has_bypass[x]) return false;
                 if (!sn_succs[x].empty()) {
-                    if (s_no_struct_dup_leaf || stop == EXIT ||
+                    if (s_disable_struct_tail || stop == EXIT ||
                         sn_succs[x].size() != 1u || sn_succs[x][0] != stop) {
                         return false;
                     }
                 }
                 const auto &insts = fn.blocks[snodes[x].entry].insts;
-                if (s_no_struct_dup_leaf) {
+                if (s_disable_struct_tail) {
                     return insts.size() <= 8u;
                 }
                 if (insts.size() > 24u) return false;
@@ -14973,10 +14984,10 @@ private:
 
             auto is_clean_bounded_region = [&](uint32_t start, uint32_t m_stop) -> bool {
                 if (m_stop == EXIT || m_stop >= nsn || start == m_stop) return false;
-                if (sn_has_bypass[start] || (s_no_struct_extexit && sn_has_ext_exit[start])) return false;
+                if (sn_has_bypass[start] || (s_disable_struct_tail && sn_has_ext_exit[start])) return false;
                 const auto reg = collect_sub(start, m_stop);
                 for (uint32_t x : reg) {
-                    if (sn_has_bypass[x] || (s_no_struct_extexit && sn_has_ext_exit[x])) return false;
+                    if (sn_has_bypass[x] || (s_disable_struct_tail && sn_has_ext_exit[x])) return false;
                     if (x == start) continue;
                     for (uint32_t p : sn_preds[x]) {
                         if (!reg.count(p)) return false;
@@ -15046,7 +15057,7 @@ private:
                         // full-suffix resumption, still emit the closed single-entry hammock
                         // `[sni .. h_stop)` with full structured `emit_range` and store `pc_var = h_stop`
                         // strictly on edges transitioning to `h_stop`!
-                        if (!s_no_struct_hammock) {
+                        if (!s_disable_struct_tail) {
                             auto try_hammock_stop = [&](uint32_t h_stop,
                                                         std::unordered_set<uint32_t> &out_h) -> bool {
                                 if (h_stop == EXIT || h_stop >= nsn || h_stop == sni) return false;
@@ -15225,6 +15236,8 @@ private:
                     } else if (term->kind == InstKind::Switch) {
                         AirVal sv = get_val(fn, bb_vals, term->operands[0]);
                         nir_def *sval = sv.ssa ? sv.ssa : nir_imm_int(&b_, 0);
+                        const uint32_t sw_ebw = exact_int_bit_width(sv.type_id);
+                        const uint64_t sw_mask = mask_for_bits((sw_ebw > 0u && sw_ebw < sval->bit_size) ? sw_ebw : sval->bit_size);
                         uint64_t const_sv = 0;
                         bool have_const_sv = eval_const_u64(sval, const_sv);
                         if (!have_const_sv && sccp_converged && !term->operands.empty()) {
@@ -15236,15 +15249,14 @@ private:
                         }
                         if (have_const_sv) {
                             single_target = term->br_false_bb;
-                            const uint64_t sm = mask_for_bits(sval->bit_size);
                             for (const auto &sc : term->sw_cases) {
-                                if ((sc.val & sm) == (const_sv & sm)) {
+                                if ((sc.val & sw_mask) == (const_sv & sw_mask)) {
                                     single_target = sc.bb_idx;
                                     break;
                                 }
                             }
                         } else {
-                            dyn_sw_val = sval;
+                            dyn_sw_val = (sw_ebw > 0u && sw_ebw < sval->bit_size) ? nir_iand_imm(&b_, sval, sw_mask) : sval;
                         }
                     }
 
@@ -15357,7 +15369,7 @@ private:
                         }
 
                         uint32_t m = ipdom[u];
-                        if (!s_no_struct_mstop && m == EXIT && stop != EXIT && !top_level_dag) {
+                        if (!s_disable_struct_tail && m == EXIT && stop != EXIT && !top_level_dag) {
                             m = stop;
                         }
                         const bool depth_ok = (pdom_depth[m] >= pdom_depth[stop]);
@@ -15416,7 +15428,7 @@ private:
                         // forces ipdom[u] == EXIT, one arm (body_sn) still merges cleanly into the sibling arm
                         // (merge_sn) for all non-exiting paths. Emit `if (c) { body } else { edge_copies }` and
                         // continue linearly at merge_sn with zero pc_var dispatch and real hardware `br` break!
-                        if (!s_no_struct_tri && loop_hdr != UINT32_MAX &&
+                        if (!s_disable_struct_tail && loop_hdr != UINT32_MAX &&
                             st != EXIT && sf != EXIT && st != sf) {
                             auto try_tri_merge = [&](uint32_t body_sn, uint32_t merge_sn,
                                                      std::unordered_set<uint32_t> &Bsub) -> bool {
@@ -15489,7 +15501,7 @@ private:
                     }();
                     if (dyn_sw_val != nullptr && !s_no_struct_switch) {
                         uint32_t m = ipdom[u];
-                        if (!s_no_struct_mstop && m == EXIT && stop != EXIT && !top_level_dag) {
+                        if (!s_disable_struct_tail && m == EXIT && stop != EXIT && !top_level_dag) {
                             m = stop;
                         }
                         const bool depth_ok = (pdom_depth[m] >= pdom_depth[stop]);
@@ -15590,11 +15602,15 @@ private:
                             std::vector<nir_if *> sw_ifs;
                             sw_ifs.reserve(arms.size());
                             bool ok = true;
+                            const uint32_t sw_ebw2 = !term->operands.empty()
+                                ? exact_int_bit_width(get_val(fn, bb_vals, term->operands[0]).type_id) : 0u;
+                            const uint64_t sw_mask2 = mask_for_bits(
+                                (sw_ebw2 > 0u && sw_ebw2 < dyn_sw_val->bit_size) ? sw_ebw2 : dyn_sw_val->bit_size);
                             for (const auto &a : arms) {
-                                nir_def *cond = nir_ieq_imm(&b_, dyn_sw_val, static_cast<int64_t>(a.vals[0]));
+                                nir_def *cond = nir_ieq_imm(&b_, dyn_sw_val, static_cast<int64_t>(a.vals[0] & sw_mask2));
                                 for (size_t vi = 1u; vi < a.vals.size(); ++vi) {
                                     cond = nir_ior(&b_, cond,
-                                                   nir_ieq_imm(&b_, dyn_sw_val, static_cast<int64_t>(a.vals[vi])));
+                                                   nir_ieq_imm(&b_, dyn_sw_val, static_cast<int64_t>(a.vals[vi] & sw_mask2)));
                                 }
                                 nir_if *sif = nir_push_if(&b_, cond);
                                 sw_ifs.push_back(sif);

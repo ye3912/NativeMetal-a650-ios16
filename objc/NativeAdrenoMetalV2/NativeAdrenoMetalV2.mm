@@ -14092,65 +14092,6 @@ static BOOL nm_v2_dispatch_ycbcr_csc_if_needed(NMV2DeviceState *st,
                         tex->_ycbcrCscP0ShadowRoot ? 1 : 0, tex->_ycbcrCscP1ShadowRoot ? 1 : 0);
                 }
             }
-            const char *yDbg = getenv("NATIVE_METAL_YCBCR_DBG");
-            if (yDbg && tex->_res.cpu_ptr && strcmp(yDbg, "blue") == 0) {
-                uint32_t *dst32 = (uint32_t *)tex->_res.cpu_ptr;
-                const size_t nWords = ((size_t)dstBpr * (size_t)h) / 4u;
-                for (size_t i = 0; i < nWords; ++i) dst32[i] = 0xFFFF0000u; // opaque blue in BGRA8
-                (void)nm_v2_resource_mark_cpu_written(st->_dev, tex->_res.token_id, tex->_res.token_generation,
-                                                      tex->_res.token_kind, tex->_res.token_flags);
-                tex->_ycbcrCscLastSeed = curSeed;
-                tex->_ycbcrCscValid = YES;
-                if (nm_v2_diag_active()) nm_v2_diag_logf("YCBCR-BLUE %ux%u", w, h);
-                return YES;
-            }
-            if (yDbg && tex->_res.cpu_ptr && strcmp(yDbg, "cpu") == 0 && !isP010) {
-                if (IOSurfaceLock(tex->_iosurface, kIOSurfaceLockReadOnly, nullptr) == kIOReturnSuccess) {
-                    const uint8_t *p0 = (const uint8_t *)IOSurfaceGetBaseAddressOfPlane(tex->_iosurface, 0);
-                    const uint8_t *p1 = (const uint8_t *)IOSurfaceGetBaseAddressOfPlane(tex->_iosurface, 1);
-                    const size_t b0 = IOSurfaceGetBytesPerRowOfPlane(tex->_iosurface, 0);
-                    const size_t b1 = IOSurfaceGetBytesPerRowOfPlane(tex->_iosurface, 1);
-                    if (p0 && p1 && b0 > 0 && b1 > 0) {
-                        uint8_t *dst = (uint8_t *)tex->_res.cpu_ptr;
-                        const bool fr = (tex->_ycbcrCscFullRange != 0u);
-                        for (uint32_t yy = 0; yy < h; ++yy) {
-                            uint8_t *row = dst + (size_t)yy * dstBpr;
-                            const uint8_t *yr = p0 + (size_t)yy * b0;
-                            const uint8_t *uvr = p1 + (size_t)(yy / 2u) * b1;
-                            for (uint32_t xx = 0; xx < w; ++xx) {
-                                float Y = (float)yr[xx];
-                                float Cb = (float)uvr[(xx / 2u) * 2u] - 128.0f;
-                                float Cr = (float)uvr[(xx / 2u) * 2u + 1u] - 128.0f;
-                                if (!fr) { Y = (Y - 16.0f) * 1.164383f; }
-                                float R = Y + 1.402f * Cr;
-                                float G = Y - 0.344136f * Cb - 0.714136f * Cr;
-                                float B = Y + 1.772f * Cb;
-                                if (tex->_ycbcrCscMatrix == 1u) {
-                                    R = Y + 1.5748f * Cr;
-                                    G = Y - 0.1873f * Cb - 0.4681f * Cr;
-                                    B = Y + 1.8556f * Cb;
-                                }
-                                auto cl = [](float v) -> uint8_t { return (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v + 0.5f)); };
-                                row[xx * 4u + 0u] = cl(B);
-                                row[xx * 4u + 1u] = cl(G);
-                                row[xx * 4u + 2u] = cl(R);
-                                row[xx * 4u + 3u] = 255u;
-                            }
-                        }
-                        (void)nm_v2_resource_mark_cpu_written(st->_dev, tex->_res.token_id, tex->_res.token_generation,
-                                                              tex->_res.token_kind, tex->_res.token_flags);
-                        tex->_ycbcrCscLastSeed = curSeed;
-                        tex->_ycbcrCscValid = YES;
-                    }
-                    IOSurfaceUnlock(tex->_iosurface, kIOSurfaceLockReadOnly, nullptr);
-                    if (nm_v2_diag_active() && tex->_res.cpu_ptr) {
-                        const uint32_t *d32 = (const uint32_t *)tex->_res.cpu_ptr;
-                        nm_v2_diag_logf("YCBCR-CPU %ux%u dst0=[%08x,%08x]", w, h, d32[0], d32[1]);
-                    }
-                    if (tex->_ycbcrCscValid) return YES;
-                }
-            }
-
             // Pack bindless desc_set=0: slot0=2-plane YCbCr tex, slot1=linear sampler,
             // slot2=dst BGRA8 SSBO, slot3=params UBO (data at +256).
             NmV2ResourceInfo descPool{};
@@ -27175,34 +27116,6 @@ static NMV2VideoLease *nm_v2_create_video_lease(NSArray *objects) NS_RETURNS_RET
         } else {
             memcpy((uint8_t *)dc->_dstBo->_res.cpu_ptr + dc->_dstOff,
                    (const uint8_t *)buf->_res.cpu_ptr + dc->_srcOff, dc->_copyBytes);
-            static const bool sChUboLog = []() {
-                const char *e = getenv("NATIVE_METAL_DUMP_FS");
-                const char *pn = getprogname();
-                return e && e[0] != '\0' && e[0] != '0' && pn && strcmp(pn, "chronod") == 0;
-            }();
-            if (sChUboLog && nm_v2_diag_active()) {
-                static std::atomic<uint32_t> sChUboN{0u};
-                const uint32_t ui = sChUboN.fetch_add(1u, std::memory_order_relaxed);
-                if (ui < 16u) {
-                    uint32_t w[8] = {};
-                    const size_t ncp = dc->_copyBytes < sizeof(w) ? dc->_copyBytes : sizeof(w);
-                    memcpy(w, (const uint8_t *)buf->_res.cpu_ptr + dc->_srcOff, ncp);
-                    nm_v2_diag_logf("CHUBO #%u src=%llu dst=%llu len=%zu slen=%llu dva=0x%llx w=%08x,%08x,%08x,%08x,%08x,%08x,%08x,%08x",
-                        ui, (unsigned long long)dc->_srcOff, (unsigned long long)dc->_dstOff, dc->_copyBytes,
-                        (unsigned long long)buf->_length,
-                        (unsigned long long)(dc->_dstBo->_res.gpu_va + dc->_dstOff),
-                        w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
-                    if (ui == 0u && dc->_copyBytes >= 144u) {
-                        uint32_t ww[36] = {};
-                        memcpy(ww, (const uint8_t *)buf->_res.cpu_ptr + dc->_srcOff, 144u);
-                        for (uint32_t k = 8u; k < 36u; k += 8u) {
-                            nm_v2_diag_logf("CHUBO0+%u %08x,%08x,%08x,%08x,%08x,%08x,%08x,%08x",
-                                k*4u, ww[k], k+1<36?ww[k+1]:0u, k+2<36?ww[k+2]:0u, k+3<36?ww[k+3]:0u,
-                                k+4<36?ww[k+4]:0u, k+5<36?ww[k+5]:0u, k+6<36?ww[k+6]:0u, k+7<36?ww[k+7]:0u);
-                        }
-                    }
-                }
-            }
         }
         if (buf->_iosurface) IOSurfaceUnlock(buf->_iosurface, kIOSurfaceLockReadOnly, nullptr);
         if (hasSubPr) {
@@ -38017,36 +37930,6 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                    message:@"draw issued without valid compiled render pipeline state"];
         return NO;
     }
-    static const char *const sDbgSkipFs = getenv("NM_DBG_SKIP_FS");
-    if (sDbgSkipFs && sDbgSkipFs[0] != '\0' && _pipeline->_fragmentFunction && _pipeline->_fragmentFunction->_name) {
-        const char *fnm = _pipeline->_fragmentFunction->_name.UTF8String;
-        if (fnm) {
-            const char *q = sDbgSkipFs;
-            while (*q) {
-                while (*q == ',') ++q;
-                const char *e = q;
-                while (*e && *e != ',') ++e;
-                const size_t n = (size_t)(e - q);
-                if (n > 0u) {
-                    const char *h = fnm;
-                    bool hit = false;
-                    for (; *h; ++h) {
-                        if (strncmp(h, q, n) == 0) { hit = true; break; }
-                    }
-                    if (hit) {
-                        static std::atomic<uint32_t> sSkipCnt{0u};
-                        const uint32_t si = sSkipCnt.fetch_add(1u, std::memory_order_relaxed);
-                        if (si < 8u && nm_v2_diag_active()) {
-                            nm_v2_diag_logf("SKIPFS #%u %s", si, fnm);
-                        }
-                        return NO;
-                    }
-                }
-                q = e;
-            }
-        }
-    }
-
     // v448: Avoid 640-byte stack bzero per draw; every NmV2DrawBundle field is gated by bnd.flags
     // (or extra_ubo_count > 0), so only initialize the 3 unconditional header fields up front.
     NmV2DrawBundle bnd;
@@ -39327,98 +39210,6 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         const char *e = getenv("NATIVE_METAL_LOG_ALL_SUBMITS");
         return e && e[0] != '\0' && e[0] != '0';
     }();
-    static const bool sDumpFs = []() {
-        const char *e = getenv("NATIVE_METAL_DUMP_FS");
-        return e && e[0] != '\0' && e[0] != '0';
-    }();
-    if (sDumpFs && nm_v2_diag_active() && _pipeline && _pipeline->_fragmentFunction) {
-        static uint64_t sFsSeen[64];
-        static std::atomic<uint32_t> sFsCnt{0};
-        const uint16_t m0f = _pipeline->_mrtExt.mrts[0].pixel_format;
-        const uint64_t fk = ((uint64_t)(uintptr_t)_pipeline->_fragmentFunction) ^ ((uint64_t)m0f << 48) ^ ((uint64_t)_pipeline->_mrtExt.mrts[0].blend_enable << 40);
-        bool seen = false;
-        const uint32_t cur = sFsCnt.load(std::memory_order_relaxed);
-        for (uint32_t k = 0; k < cur && k < 64u; ++k) { if (sFsSeen[k] == fk) { seen = true; break; } }
-        if (!seen) {
-            const uint32_t idx = sFsCnt.fetch_add(1u, std::memory_order_relaxed);
-            if (idx < 64u) {
-                sFsSeen[idx] = fk;
-                nm_v2_diag_logf("FS fmt=%u bl=%u wm=0x%x fs=%s vs=%s",
-                    (unsigned)m0f, (unsigned)_pipeline->_mrtExt.mrts[0].blend_enable,
-                    (unsigned)_pipeline->_mrtExt.mrts[0].color_write_mask,
-                    _pipeline->_fragmentFunction->_name.UTF8String ?: "",
-                    (_pipeline->_vertexFunction && _pipeline->_vertexFunction->_name) ? _pipeline->_vertexFunction->_name.UTF8String : "");
-            }
-        }
-        static const bool sIsChronod = []() {
-            const char *pn = getprogname();
-            return pn && strcmp(pn, "chronod") == 0;
-        }();
-        if (sIsChronod && drawTail) {
-            static std::atomic<uint32_t> sChDraw465{0u};
-            static std::atomic<uint32_t> sChDraw155{0u};
-            const bool is465 = (_renderWidth == 465u && _renderHeight == 465u);
-            const bool is155 = (_renderWidth == 155u && _renderHeight == 155u);
-            uint32_t di = 999u;
-            if (is465) di = sChDraw465.fetch_add(1u, std::memory_order_relaxed);
-            else if (is155) di = sChDraw155.fetch_add(1u, std::memory_order_relaxed);
-            if (di < 8u) {
-                nm_v2_diag_logf("CHD %u #%u %ux%u mrt=%u fs=%s b=%u/%u wm=%x/%x p=%u c=%u",
-                    _renderWidth, di, _renderWidth, _renderHeight,
-                    (unsigned)_pipeline->_mrtExt.mrt_count,
-                    _pipeline->_fragmentFunction->_name.UTF8String ?: "",
-                    (unsigned)_pipeline->_mrtExt.mrts[0].blend_enable,
-                    (unsigned)_pipeline->_mrtExt.mrts[1].blend_enable,
-                    (unsigned)_pipeline->_mrtExt.mrts[0].color_write_mask,
-                    (unsigned)_pipeline->_mrtExt.mrts[1].color_write_mask,
-                    (unsigned)drawTail->draw_prim_type, (unsigned)drawTail->draw_count);
-                for (uint32_t bi = 0u; bi < 8u; ++bi) {
-                    if ((_fsBufMask & (1u << bi)) == 0u) continue;
-                    NMV2Buffer *fb = _slots->fragmentBuffers[bi];
-                    NMV2TransientBO *ft = _slots->fragmentTransientBuffers[bi];
-                    const uint64_t foff = _slots->fragmentOffsets[bi];
-                    const uint64_t fsz = _slots->fragmentSizes[bi];
-                    uint32_t w[4] = {};
-                    const void *cp = fb ? fb->_res.cpu_ptr : (ft ? ft->_res.cpu_ptr : nullptr);
-                    const uint64_t csz = fb ? fb->_res.size_bytes : (ft ? ft->_res.size_bytes : 0ULL);
-                    if (cp && foff < csz) {
-                        const size_t n = (size_t)((csz - foff < 16ULL) ? (csz - foff) : 16ULL);
-                        memcpy(w, (const uint8_t *)cp + foff, n);
-                    }
-                    nm_v2_diag_logf("CHFB %u #%u s=%u %s off=%llu sz=%llu w=%08x,%08x,%08x,%08x",
-                        _renderWidth, di, bi, fb ? "B" : (ft ? "T" : "-"),
-                        (unsigned long long)foff, (unsigned long long)fsz, w[0], w[1], w[2], w[3]);
-                    if (_renderWidth == 465u && di == 0u && bi == 3u && cp && foff + 64ULL <= csz) {
-                        uint32_t sw[16] = {};
-                        memcpy(sw, (const uint8_t *)cp + foff, 64u);
-                        nm_v2_diag_logf("CHS3+16 %08x,%08x,%08x,%08x,%08x,%08x,%08x,%08x", sw[4],sw[5],sw[6],sw[7],sw[8],sw[9],sw[10],sw[11]);
-                        nm_v2_diag_logf("CHS3+48 %08x,%08x,%08x,%08x", sw[12],sw[13],sw[14],sw[15]);
-                    }
-                }
-                for (uint32_t ti = 0u; ti < 8u; ++ti) {
-                    NMV2Texture *ftx = _slots->fragmentTextures[ti];
-                    if (!ftx) continue;
-                    nm_v2_diag_logf("CHFT %u #%u s=%u %lux%lu mtl=%lu lay=%u sid=%u",
-                        _renderWidth, di, ti,
-                        (unsigned long)(ftx->_desc ? ftx->_desc.width : 0),
-                        (unsigned long)(ftx->_desc ? ftx->_desc.height : 0),
-                        (unsigned long)(ftx->_desc ? ftx->_desc.pixelFormat : 0),
-                        (unsigned)ftx->_layout,
-                        ftx->_iosurface ? (unsigned)IOSurfaceGetID(ftx->_iosurface) : 0u);
-                }
-                uint32_t vbm = _vsBufMask & 0xFFu;
-                for (uint32_t bi = 0u; bi < 8u; ++bi) {
-                    if ((vbm & (1u << bi)) == 0u) continue;
-                    NMV2Buffer *vb = _slots->vertexBuffers[bi];
-                    NMV2TransientBO *vt = _slots->vertexTransientBuffers[bi];
-                    nm_v2_diag_logf("CHVB %u #%u s=%u %s off=%llu sz=%llu",
-                        _renderWidth, di, bi, vb ? "B" : (vt ? "T" : "-"),
-                        (unsigned long long)_slots->vertexOffsets[bi],
-                        (unsigned long long)_slots->vertexSizes[bi]);
-                }
-            }
-        }
-    }
     if (sLogDraws) {
         nm_v2_diag_logf("DRAW-STATE vsVa=0x%llx fsVa=0x%llx vsUbo=0x%x fsUbo=0x%x vsRw=0x%x fsRw=0x%x tier2=%d descSet1=%d",
                         (unsigned long long)_pipeline->_vsRes.gpu_va,
