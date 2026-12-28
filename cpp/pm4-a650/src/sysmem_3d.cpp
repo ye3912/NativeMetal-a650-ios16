@@ -1378,9 +1378,9 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
         if (st != NM_EMIT_OK) return st;
     }
     if (emitted_clear) {
-        if (!pass_has_draws && writer.is_a750() && !emitted_ds_clear) {
+        if (!pass_has_draws && (writer.is_a750() || writer.is_a650()) && !emitted_ds_clear) {
             // Clear-only SYSMEM pass (0 draws): defer A2D->3D CCU flush/invalidate until a
-            // subsequent barrier actually consumes this RT, keeping hot 3 MiB Color CCU intact.
+            // subsequent barrier actually consumes this RT, keeping hot Color CCU intact.
             writer.mark_a2d_clear_dirty(emitted_color_clear, emitted_ds_clear);
         } else {
             NmEmitStatus st = writer.emit_a740_sysmem_clear_sync(emitted_color_clear, emitted_ds_clear);

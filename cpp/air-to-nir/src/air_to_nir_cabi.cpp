@@ -43,6 +43,14 @@ bool early_preamble_disabled() {
     return sDisabled;
 }
 
+bool a650_salu_disabled() {
+    static const bool sDisabled = []() {
+        const char *e = std::getenv("NM_AIR_DISABLE_A650_SALU");
+        return e && e[0] != '\0' && e[0] != '0';
+    }();
+    return sDisabled;
+}
+
 bool a740_early_preamble_enabled() {
     static const bool sEnabled = []() {
         const char *e = std::getenv("NM_AIR_A740_EARLY_PREAMBLE");
@@ -295,9 +303,12 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
         // NM_AIR_DISABLE_EARLY_PREAMBLE=1 for A/B debugging.
         ctx->dev_info.props.has_early_preamble = !early_preamble_disabled();
     } else if (chip_id == NM_AIR_CHIP_ADRENO_650) {
-        // Adreno 650v2 (a6xx_gen3): standard wave-0 preamble only; no Gen7 SALU or early preamble.
-        ctx->dev_info.props.has_early_preamble = false;
-        ctx->dev_info.props.has_scalar_alu = false;
+        // Adreno 650v2 (a6xx_gen3, Mesa freedreno_devices.py:214-215) natively supports both
+        // hardware early preambles and scalar ALU (shared registers r48..r55). Allow opt-out
+        // via NM_AIR_DISABLE_EARLY_PREAMBLE=1 / NM_AIR_DISABLE_A650_SALU=1 for A/B testing;
+        // 1x1x1 compute shaders still route to ir3_nosalu below.
+        ctx->dev_info.props.has_early_preamble = !early_preamble_disabled();
+        ctx->dev_info.props.has_scalar_alu = !a650_salu_disabled();
         ctx->dev_info.props.load_shader_consts_via_preamble = false;
     } else if (chip_id == NM_AIR_CHIP_ADRENO_740 &&
                (!a740_early_preamble_enabled() || early_preamble_disabled())) {
@@ -723,7 +734,8 @@ const char *nm_air_compiler_revision_for_chip(uint32_t chip_id) {
         static const std::string sA650Rev = []() {
             std::string r = nm_air_compiler_revision();
             const size_t p = r.find("-a750r3");
-            if (p != std::string::npos) r.replace(p, 7, "-a650r3");
+            if (p != std::string::npos) r.replace(p, 7, "-a650r4");
+            if (a650_salu_disabled()) r += "-nosalu";
             return r;
         }();
         return sA650Rev.c_str();

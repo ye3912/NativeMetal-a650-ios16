@@ -1072,35 +1072,84 @@ NmEmitStatus nm_a650_plan_gmem_tiles(const NmRenderPassBeginPayload *rp,
 
 namespace nm::pm4 {
 
+static bool a650_full_gmem_sync() {
+    static const bool sFull = []() {
+        const char *e = std::getenv("NM_A650_FULL_GMEM_SYNC");
+        return e && e[0] != '\0' && e[0] != '0';
+    }();
+    return sFull;
+}
+
 NmEmitStatus emit_a650_ccu_transition(IbWriter &writer, bool to_gmem, bool force_clean_and_inv,
                                       bool already_idle) {
-    /* Exact Mesa tu_emit_cache_flush_ccu<A6XX> (tu_cmd_buffer.cc:676-737):
-     * A6XX RB_CCU_CNTL (0x8e07) is non-pipelined -> MUST clean + inv + WFI before PKT4 write
-     * when transitioning modes; skip redundant WFI/PKT4 when mode is already active. */
+    /* Exact Mesa tu_emit_cache_flush_ccu<A6XX> (tu_cmd_buffer.cc:700-737) &
+     * tu6_emit_flushes<A6XX> (tu_cmd_buffer.cc:371-411):
+     * - Leaving GMEM needs invalidate only (no SYSMEM CCU clean).
+     * - Leaving SYSMEM flushes only dirty CCU/blit domains (all when mode is unknown).
+     * - Coalesce cleans + invalidates behind a single WMW (if flushed) + single WFI before
+     *   non-pipelined RB_CCU_CNTL (0x8e07), eliminating the redundant second WFI. */
     const int8_t target = to_gmem ? 1 : 0;
-    const bool mode_changed = (writer.a650_ccu_mode() != target);
+    const int8_t cur_mode = writer.a650_ccu_mode();
+    const bool mode_changed = (cur_mode != target);
     if (!force_clean_and_inv && !mode_changed) {
         return NM_EMIT_OK;
     }
+    const bool full_sync = a650_full_gmem_sync();
+    bool did_wfi = false;
     NmEmitStatus st = NM_EMIT_OK;
     if (force_clean_and_inv) {
-        st = emit_a6_event(writer, PC_CCU_FLUSH_COLOR_TS, true);
-        if (st != NM_EMIT_OK) return st;
-        st = emit_a6_event(writer, PC_CCU_FLUSH_DEPTH_TS, true);
-        if (st != NM_EMIT_OK) return st;
-        st = emit_a6_event(writer, PC_CCU_RESOLVE_TS, true);
-        if (st != NM_EMIT_OK) return st;
-        st = writer.emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
-        if (st != NM_EMIT_OK) return st;
-        st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
-        if (st != NM_EMIT_OK) return st;
-        st = emit_a6_event(writer, PC_CCU_INVALIDATE_COLOR, false);
-        if (st != NM_EMIT_OK) return st;
-        st = emit_a6_event(writer, PC_CCU_INVALIDATE_DEPTH, false);
-        if (st != NM_EMIT_OK) return st;
+        if (full_sync) {
+            st = emit_a6_event(writer, PC_CCU_FLUSH_COLOR_TS, true);
+            if (st != NM_EMIT_OK) return st;
+            st = emit_a6_event(writer, PC_CCU_FLUSH_DEPTH_TS, true);
+            if (st != NM_EMIT_OK) return st;
+            st = emit_a6_event(writer, PC_CCU_RESOLVE_TS, true);
+            if (st != NM_EMIT_OK) return st;
+            st = writer.emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
+            if (st != NM_EMIT_OK) return st;
+            st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+            if (st != NM_EMIT_OK) return st;
+            st = emit_a6_event(writer, PC_CCU_INVALIDATE_COLOR, false);
+            if (st != NM_EMIT_OK) return st;
+            st = emit_a6_event(writer, PC_CCU_INVALIDATE_DEPTH, false);
+            if (st != NM_EMIT_OK) return st;
+        } else {
+            const uint32_t dirty = writer.dirty_domains();
+            const bool mode_unknown = (cur_mode < 0);
+            const bool leaving_gmem = (cur_mode == 1) && !to_gmem;
+            bool did_flush = false;
+            if (!leaving_gmem) {
+                if (mode_unknown || (dirty & IbWriter::NM_DIRTY_CCU_COLOR) != 0u) {
+                    st = emit_a6_event(writer, PC_CCU_FLUSH_COLOR_TS, true);
+                    if (st != NM_EMIT_OK) return st;
+                    did_flush = true;
+                }
+                if (mode_unknown || (dirty & IbWriter::NM_DIRTY_CCU_DEPTH) != 0u) {
+                    st = emit_a6_event(writer, PC_CCU_FLUSH_DEPTH_TS, true);
+                    if (st != NM_EMIT_OK) return st;
+                    did_flush = true;
+                }
+                if (mode_unknown || (dirty & IbWriter::NM_DIRTY_BLIT_CACHE) != 0u) {
+                    st = emit_a6_event(writer, PC_CCU_RESOLVE_TS, true);
+                    if (st != NM_EMIT_OK) return st;
+                    did_flush = true;
+                }
+            }
+            st = emit_a6_event(writer, PC_CCU_INVALIDATE_COLOR, false);
+            if (st != NM_EMIT_OK) return st;
+            st = emit_a6_event(writer, PC_CCU_INVALIDATE_DEPTH, false);
+            if (st != NM_EMIT_OK) return st;
+            if (did_flush) {
+                st = writer.emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
+                if (st != NM_EMIT_OK) return st;
+            }
+            st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+            if (st != NM_EMIT_OK) return st;
+            did_wfi = true;
+        }
     }
     if (mode_changed) {
-        if (!already_idle) {
+        if (!already_idle && !did_wfi) {
             st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
             if (st != NM_EMIT_OK) return st;
         }
@@ -2045,28 +2094,70 @@ NmEmitStatus emit_gmem_a650_tile_end_mrt(IbWriter &writer,
 }
 
 NmEmitStatus emit_gmem_a650_pass_epilogue(IbWriter &writer) {
-    /* Exact Mesa A6XX GMEM -> SYSMEM transition: drain CCU/blit/UCHE, invalidate CCU & UCHE,
-     * WFI, restore RB_CCU_CNTL to SYSMEM (0x30000 FULL), reset bin/window regs & RM6_DIRECT_RENDER. */
-    NmEmitStatus st = emit_a6_event(writer, PC_CCU_FLUSH_COLOR_TS, true);
-    if (st != NM_EMIT_OK) return st;
-    st = emit_a6_event(writer, PC_CCU_FLUSH_DEPTH_TS, true);
-    if (st != NM_EMIT_OK) return st;
-    st = emit_a6_event(writer, PC_CCU_RESOLVE_TS, true);
-    if (st != NM_EMIT_OK) return st;
-    st = emit_a6_event(writer, CACHE_FLUSH_TS, true);
-    if (st != NM_EMIT_OK) return st;
-    st = writer.emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
-    if (st != NM_EMIT_OK) return st;
-    st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
-    if (st != NM_EMIT_OK) return st;
-    st = emit_a6_event(writer, PC_CCU_INVALIDATE_COLOR, false);
-    if (st != NM_EMIT_OK) return st;
-    st = emit_a6_event(writer, PC_CCU_INVALIDATE_DEPTH, false);
-    if (st != NM_EMIT_OK) return st;
-    st = emit_a6_event(writer, CACHE_INVALIDATE, false);
-    if (st != NM_EMIT_OK) return st;
-    st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
-    if (st != NM_EMIT_OK) return st;
+    /* Mesa A6XX GMEM -> SYSMEM transition (fd6_gmem.cc:1979-1997 + tu6_emit_flushes:371-411):
+     * tile_end_mrt already ran WFI after BLIT_EVENT_STORE. Only flush CCU/UCHE domains that
+     * are actually dirty (always drain PC_CCU_RESOLVE_TS for tile stores), coalesce invalidates
+     * behind a single WMW+WFI (split only when UCHE is dirty), then restore RB_CCU_CNTL. */
+    NmEmitStatus st = NM_EMIT_OK;
+    if (a650_full_gmem_sync()) {
+        st = emit_a6_event(writer, PC_CCU_FLUSH_COLOR_TS, true);
+        if (st != NM_EMIT_OK) return st;
+        st = emit_a6_event(writer, PC_CCU_FLUSH_DEPTH_TS, true);
+        if (st != NM_EMIT_OK) return st;
+        st = emit_a6_event(writer, PC_CCU_RESOLVE_TS, true);
+        if (st != NM_EMIT_OK) return st;
+        st = emit_a6_event(writer, CACHE_FLUSH_TS, true);
+        if (st != NM_EMIT_OK) return st;
+        st = writer.emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
+        if (st != NM_EMIT_OK) return st;
+        st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+        if (st != NM_EMIT_OK) return st;
+        st = emit_a6_event(writer, PC_CCU_INVALIDATE_COLOR, false);
+        if (st != NM_EMIT_OK) return st;
+        st = emit_a6_event(writer, PC_CCU_INVALIDATE_DEPTH, false);
+        if (st != NM_EMIT_OK) return st;
+        st = emit_a6_event(writer, CACHE_INVALIDATE, false);
+        if (st != NM_EMIT_OK) return st;
+        st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+        if (st != NM_EMIT_OK) return st;
+    } else {
+        const uint32_t dirty = writer.dirty_domains();
+        const bool dirty_color = (dirty & IbWriter::NM_DIRTY_CCU_COLOR) != 0u;
+        const bool dirty_depth = (dirty & IbWriter::NM_DIRTY_CCU_DEPTH) != 0u;
+        const bool dirty_uche =
+            (dirty & (IbWriter::NM_DIRTY_UCHE_WRITE | IbWriter::NM_DIRTY_IMAGE_WRITE |
+                      IbWriter::NM_DIRTY_CP_MEM_WRITE)) != 0u;
+        if (dirty_color) {
+            st = emit_a6_event(writer, PC_CCU_FLUSH_COLOR_TS, true);
+            if (st != NM_EMIT_OK) return st;
+        }
+        if (dirty_depth) {
+            st = emit_a6_event(writer, PC_CCU_FLUSH_DEPTH_TS, true);
+            if (st != NM_EMIT_OK) return st;
+        }
+        st = emit_a6_event(writer, PC_CCU_RESOLVE_TS, true);
+        if (st != NM_EMIT_OK) return st;
+        if (dirty_uche) {
+            st = emit_a6_event(writer, CACHE_FLUSH_TS, true);
+            if (st != NM_EMIT_OK) return st;
+            st = writer.emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
+            if (st != NM_EMIT_OK) return st;
+            st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+            if (st != NM_EMIT_OK) return st;
+        }
+        st = emit_a6_event(writer, PC_CCU_INVALIDATE_COLOR, false);
+        if (st != NM_EMIT_OK) return st;
+        st = emit_a6_event(writer, PC_CCU_INVALIDATE_DEPTH, false);
+        if (st != NM_EMIT_OK) return st;
+        st = emit_a6_event(writer, CACHE_INVALIDATE, false);
+        if (st != NM_EMIT_OK) return st;
+        if (!dirty_uche) {
+            st = writer.emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
+            if (st != NM_EMIT_OK) return st;
+        }
+        st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+        if (st != NM_EMIT_OK) return st;
+    }
     writer.clear_dirty_domains();
 
     const uint32_t zero = 0u;
