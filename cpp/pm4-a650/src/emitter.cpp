@@ -8870,13 +8870,26 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     cur_va += chunk_bytes;
                     rem -= chunk_bytes;
                 }
+                static const bool sA650KeepBlitFillBarrier = []() {
+                    const char *e = std::getenv("NM_A650_KEEP_BLIT_FILL_BARRIER");
+                    return e && e[0] != '\0' && e[0] != '0';
+                }();
                 const bool next_is_pure_a2d_fill =
                     (ci + 1u < hdr.command_count) &&
                     (commands[ci + 1u].opcode == NM_CMD_BLIT_FILL_BUFFER) &&
                     (commands[ci + 1u].inline_args[1] >= 512u) &&
                     ((commands[ci + 1u].inline_args[0] & 63u) == 0u) &&
                     ((commands[ci + 1u].inline_args[1] & 3u) == 0u);
-                if (used_a2d && (rem > 0 || !next_is_pure_a2d_fill)) {
+                const bool next_is_covering_barrier =
+                    writer.is_a650() && !sA650KeepBlitFillBarrier &&
+                    (ci + 1u < hdr.command_count) &&
+                    (commands[ci + 1u].opcode == NM_CMD_BARRIER) &&
+                    ((commands[ci + 1u].flags & NM_CMD_FLAG_REQUIRES_CACHE_FLUSH) != 0) &&
+                    ((commands[ci + 1u].flags & NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE) != 0) &&
+                    (((commands[ci + 1u].inline_args[0] & 0xFFFFFFFFu) == 0u) ||
+                     (((commands[ci + 1u].inline_args[0] & 0xFFFFFFFFu) & NM_STAGE_BLIT) != 0u)) &&
+                    (((commands[ci + 1u].inline_args[2] & 0xFFFFFFFFu) & 64u) == 0u);
+                if (used_a2d && (rem > 0 || (!next_is_pure_a2d_fill && !next_is_covering_barrier))) {
                     const auto previous = writer.segment_count();
                     st = writer.ensure_budget(80, n_bos, n_relocs, NM_IB_SEG_CONTAINS_BLIT);
                     if (st != NM_EMIT_OK) return st;
