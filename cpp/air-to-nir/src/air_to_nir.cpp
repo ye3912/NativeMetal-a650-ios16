@@ -14913,18 +14913,38 @@ private:
                 const char *e = std::getenv("NM_AIR_DISABLE_STRUCT_TAIL");
                 return e && e[0] != '\0' && e[0] != '0';
             }();
+            static const bool s_no_struct_dup_leaf = []() {
+                const char *e = std::getenv("NM_AIR_NO_STRUCT_DUP_LEAF");
+                return s_disable_struct_tail || (e && e[0] != '\0' && e[0] != '0');
+            }();
+            static const bool s_no_struct_extexit = []() {
+                const char *e = std::getenv("NM_AIR_NO_STRUCT_EXTEXIT");
+                return s_disable_struct_tail || (e && e[0] != '\0' && e[0] != '0');
+            }();
+            static const bool s_no_struct_hammock = []() {
+                const char *e = std::getenv("NM_AIR_NO_STRUCT_HAMMOCK");
+                return s_disable_struct_tail || (e && e[0] != '\0' && e[0] != '0');
+            }();
+            static const bool s_no_struct_mstop = []() {
+                const char *e = std::getenv("NM_AIR_NO_STRUCT_MSTOP");
+                return s_disable_struct_tail || (e && e[0] != '\0' && e[0] != '0');
+            }();
+            static const bool s_no_struct_tri = []() {
+                const char *e = std::getenv("NM_AIR_NO_STRUCT_TRI");
+                return s_disable_struct_tail || (e && e[0] != '\0' && e[0] != '0');
+            }();
 
             auto is_dup_leaf = [&](uint32_t x, uint32_t stop) -> bool {
                 if (x >= nsn || snodes[x].is_loop) return false;
                 if (sn_has_bypass[x]) return false;
                 if (!sn_succs[x].empty()) {
-                    if (s_disable_struct_tail || stop == EXIT ||
+                    if (s_no_struct_dup_leaf || stop == EXIT ||
                         sn_succs[x].size() != 1u || sn_succs[x][0] != stop) {
                         return false;
                     }
                 }
                 const auto &insts = fn.blocks[snodes[x].entry].insts;
-                if (s_disable_struct_tail) {
+                if (s_no_struct_dup_leaf) {
                     return insts.size() <= 8u;
                 }
                 if (insts.size() > 24u) return false;
@@ -14953,10 +14973,10 @@ private:
 
             auto is_clean_bounded_region = [&](uint32_t start, uint32_t m_stop) -> bool {
                 if (m_stop == EXIT || m_stop >= nsn || start == m_stop) return false;
-                if (sn_has_bypass[start] || (s_disable_struct_tail && sn_has_ext_exit[start])) return false;
+                if (sn_has_bypass[start] || (s_no_struct_extexit && sn_has_ext_exit[start])) return false;
                 const auto reg = collect_sub(start, m_stop);
                 for (uint32_t x : reg) {
-                    if (sn_has_bypass[x] || (s_disable_struct_tail && sn_has_ext_exit[x])) return false;
+                    if (sn_has_bypass[x] || (s_no_struct_extexit && sn_has_ext_exit[x])) return false;
                     if (x == start) continue;
                     for (uint32_t p : sn_preds[x]) {
                         if (!reg.count(p)) return false;
@@ -15026,7 +15046,7 @@ private:
                         // full-suffix resumption, still emit the closed single-entry hammock
                         // `[sni .. h_stop)` with full structured `emit_range` and store `pc_var = h_stop`
                         // strictly on edges transitioning to `h_stop`!
-                        if (!s_disable_struct_tail) {
+                        if (!s_no_struct_hammock) {
                             auto try_hammock_stop = [&](uint32_t h_stop,
                                                         std::unordered_set<uint32_t> &out_h) -> bool {
                                 if (h_stop == EXIT || h_stop >= nsn || h_stop == sni) return false;
@@ -15337,7 +15357,7 @@ private:
                         }
 
                         uint32_t m = ipdom[u];
-                        if (!s_disable_struct_tail && m == EXIT && stop != EXIT && !top_level_dag) {
+                        if (!s_no_struct_mstop && m == EXIT && stop != EXIT && !top_level_dag) {
                             m = stop;
                         }
                         const bool depth_ok = (pdom_depth[m] >= pdom_depth[stop]);
@@ -15396,7 +15416,7 @@ private:
                         // forces ipdom[u] == EXIT, one arm (body_sn) still merges cleanly into the sibling arm
                         // (merge_sn) for all non-exiting paths. Emit `if (c) { body } else { edge_copies }` and
                         // continue linearly at merge_sn with zero pc_var dispatch and real hardware `br` break!
-                        if (!s_disable_struct_tail && loop_hdr != UINT32_MAX &&
+                        if (!s_no_struct_tri && loop_hdr != UINT32_MAX &&
                             st != EXIT && sf != EXIT && st != sf) {
                             auto try_tri_merge = [&](uint32_t body_sn, uint32_t merge_sn,
                                                      std::unordered_set<uint32_t> &Bsub) -> bool {
@@ -15469,7 +15489,7 @@ private:
                     }();
                     if (dyn_sw_val != nullptr && !s_no_struct_switch) {
                         uint32_t m = ipdom[u];
-                        if (!s_disable_struct_tail && m == EXIT && stop != EXIT && !top_level_dag) {
+                        if (!s_no_struct_mstop && m == EXIT && stop != EXIT && !top_level_dag) {
                             m = stop;
                         }
                         const bool depth_ok = (pdom_depth[m] >= pdom_depth[stop]);

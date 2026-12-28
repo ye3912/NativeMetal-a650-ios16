@@ -27192,6 +27192,15 @@ static NMV2VideoLease *nm_v2_create_video_lease(NSArray *objects) NS_RETURNS_RET
                         (unsigned long long)buf->_length,
                         (unsigned long long)(dc->_dstBo->_res.gpu_va + dc->_dstOff),
                         w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
+                    if (ui == 0u && dc->_copyBytes >= 144u) {
+                        uint32_t ww[36] = {};
+                        memcpy(ww, (const uint8_t *)buf->_res.cpu_ptr + dc->_srcOff, 144u);
+                        for (uint32_t k = 8u; k < 36u; k += 8u) {
+                            nm_v2_diag_logf("CHUBO0+%u %08x,%08x,%08x,%08x,%08x,%08x,%08x,%08x",
+                                k*4u, ww[k], k+1<36?ww[k+1]:0u, k+2<36?ww[k+2]:0u, k+3<36?ww[k+3]:0u,
+                                k+4<36?ww[k+4]:0u, k+5<36?ww[k+5]:0u, k+6<36?ww[k+6]:0u, k+7<36?ww[k+7]:0u);
+                        }
+                    }
                 }
             }
         }
@@ -39379,6 +39388,12 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                     nm_v2_diag_logf("CHFB %u #%u s=%u %s off=%llu sz=%llu w=%08x,%08x,%08x,%08x",
                         _renderWidth, di, bi, fb ? "B" : (ft ? "T" : "-"),
                         (unsigned long long)foff, (unsigned long long)fsz, w[0], w[1], w[2], w[3]);
+                    if (_renderWidth == 465u && di == 0u && bi == 3u && cp && foff + 64ULL <= csz) {
+                        uint32_t sw[16] = {};
+                        memcpy(sw, (const uint8_t *)cp + foff, 64u);
+                        nm_v2_diag_logf("CHS3+16 %08x,%08x,%08x,%08x,%08x,%08x,%08x,%08x", sw[4],sw[5],sw[6],sw[7],sw[8],sw[9],sw[10],sw[11]);
+                        nm_v2_diag_logf("CHS3+48 %08x,%08x,%08x,%08x", sw[12],sw[13],sw[14],sw[15]);
+                    }
                 }
                 for (uint32_t ti = 0u; ti < 8u; ++ti) {
                     NMV2Texture *ftx = _slots->fragmentTextures[ti];

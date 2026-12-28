@@ -383,6 +383,24 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
         ctx->ir3_nosalu->has_isam_ssbo = false;
         ctx->ir3_nosalu_safe->has_isam_ssbo = false;
     }
+    if (chip_id == NM_AIR_CHIP_ADRENO_650) {
+        const char *a650_nopred = std::getenv("NM_AIR_A650_NO_PRED");
+        if (a650_nopred && a650_nopred[0] != '\0' && a650_nopred[0] != '0') {
+            ctx->ir3->has_predication = false;
+            ctx->ir3_safe->has_predication = false;
+            if (ctx->ir3_gfx) ctx->ir3_gfx->has_predication = false;
+            if (ctx->ir3_gfx_safe) ctx->ir3_gfx_safe->has_predication = false;
+            if (ctx->ir3_nosalu) ctx->ir3_nosalu->has_predication = false;
+            if (ctx->ir3_nosalu_safe) ctx->ir3_nosalu_safe->has_predication = false;
+        }
+        const char *a650_safe = std::getenv("NM_AIR_A650_SAFE_DELAY");
+        if (a650_safe && a650_safe[0] != '\0' && a650_safe[0] != '0') {
+            ctx->ir3->delay_slots.non_alu = 6;
+            ctx->ir3->delay_slots.cat3_src2_read = 0;
+            ctx->ir3_safe->delay_slots.non_alu = 6;
+            ctx->ir3_safe->delay_slots.cat3_src2_read = 0;
+        }
+    }
     if (ctx->ir3->gen >= 7) {
         // Adreno 750 (0x43051401) selective hardware hazard workaround:
         // Mesa's native Gen7 delay_slots (non_alu=5, cat3_src2_read=1) only corrupts
@@ -680,6 +698,11 @@ const char *nm_air_compiler_revision(void) {
         if (no_compact) tag += "-nocompact";
         if (no_keycache) tag += "-nokeycache";
         if (no_struct_tail) tag += "-nostructtail";
+        if (env_on("NM_AIR_NO_STRUCT_DUP_LEAF")) tag += "-nodup";
+        if (env_on("NM_AIR_NO_STRUCT_EXTEXIT")) tag += "-noext";
+        if (env_on("NM_AIR_NO_STRUCT_HAMMOCK")) tag += "-noham";
+        if (env_on("NM_AIR_NO_STRUCT_MSTOP")) tag += "-nomstop";
+        if (env_on("NM_AIR_NO_STRUCT_TRI")) tag += "-notri";
         if (no_ssbo_shift) tag += "-nossboshift";
         if (no_bitpack) tag += "-nobitpack";
         if (no_ldgk) tag += "-noldgk";
@@ -724,6 +747,10 @@ const char *nm_air_compiler_revision_for_chip(uint32_t chip_id) {
             std::string r = nm_air_compiler_revision();
             const size_t p = r.find("-a750r3");
             if (p != std::string::npos) r.replace(p, 7, "-a650r2");
+            const char *np = std::getenv("NM_AIR_A650_NO_PRED");
+            if (np && np[0] != '\0' && np[0] != '0') r += "-np";
+            const char *sd = std::getenv("NM_AIR_A650_SAFE_DELAY");
+            if (sd && sd[0] != '\0' && sd[0] != '0') r += "-sd";
             return r;
         }();
         return sA650Rev.c_str();
@@ -2107,7 +2134,9 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
     lopts.single_sample = (req->flags & NM_AIR_FLAG_SINGLE_SAMPLE) != 0;
     lopts.tier2_argbuf = (req->flags & NM_AIR_FLAG_TIER2_ARGBUF) != 0;
     lopts.binning_pass = (req->flags & NM_AIR_FLAG_BINNING_PASS) != 0;
-    lopts.capture_disasm = (req->flags & NM_AIR_FLAG_CAPTURE_DISASM) != 0;
+    static const char *const s_dbg_ir3 = std::getenv("NM_DBG_DUMP_IR3");
+    const bool dbg_dump_ir3 = (s_dbg_ir3 && s_dbg_ir3[0] != '\0' && req->function_name && std::strstr(req->function_name, s_dbg_ir3) != nullptr);
+    lopts.capture_disasm = ((req->flags & NM_AIR_FLAG_CAPTURE_DISASM) != 0) || dbg_dump_ir3;
     lopts.capture_nir = (req->flags & NM_AIR_FLAG_CAPTURE_NIR) != 0;
     lopts.raster_sample_count = lopts.single_sample
         ? 1u
@@ -2711,6 +2740,25 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
     std::memcpy(out_shader->ir3_bytes, res.ir3_bytes.data(), res.ir3_bytes.size());
     out_shader->ir3_byte_count = res.ir3_bytes.size();
 
+    if (dbg_dump_ir3 && !res.disasm_text.empty()) {
+        std::fprintf(stderr, "[NM-V2 ir3] BEGIN %s bytes=%zu\n", entry->name.c_str(), res.ir3_bytes.size());
+        uint32_t ln_n = 0u;
+        size_t pos = 0u;
+        while (pos < res.disasm_text.size() && ln_n < 360u) {
+            size_t nl = res.disasm_text.find('\n', pos);
+            if (nl == std::string::npos) nl = res.disasm_text.size();
+            std::string ln = res.disasm_text.substr(pos, nl - pos);
+            if (!ln.empty() && ln.back() == '\r') ln.pop_back();
+            if (!ln.empty()) {
+                if (ln.size() > 190u) ln.resize(190u);
+                std::fprintf(stderr, "[NM-V2 ir3] %s\n", ln.c_str());
+                ++ln_n;
+            }
+            pos = nl + 1u;
+        }
+        std::fprintf(stderr, "[NM-V2 ir3] END %s lines=%u\n", entry->name.c_str(), ln_n);
+        std::fflush(stderr);
+    }
     out_shader->disasm_utf8 = dup_string(res.disasm_text, &out_shader->disasm_bytes);
     out_shader->nir_utf8 = dup_string(res.nir_text, &out_shader->nir_bytes);
 
