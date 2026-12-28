@@ -2741,7 +2741,7 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
     out_shader->ir3_byte_count = res.ir3_bytes.size();
 
     if (dbg_dump_ir3 && !res.disasm_text.empty()) {
-        std::fprintf(stderr, "[NM-V2 ir3] BEGIN %s bytes=%zu\n", entry->name.c_str(), res.ir3_bytes.size());
+        std::fprintf(stderr, "[NM-V2 ir3] BEGIN %s bytes=%zu\n", (req->function_name ? req->function_name : ""), res.ir3_bytes.size());
         uint32_t ln_n = 0u;
         size_t pos = 0u;
         while (pos < res.disasm_text.size() && ln_n < 360u) {
@@ -2756,7 +2756,7 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
             }
             pos = nl + 1u;
         }
-        std::fprintf(stderr, "[NM-V2 ir3] END %s lines=%u\n", entry->name.c_str(), ln_n);
+        std::fprintf(stderr, "[NM-V2 ir3] END %s lines=%u\n", (req->function_name ? req->function_name : ""), ln_n);
         std::fflush(stderr);
     }
     out_shader->disasm_utf8 = dup_string(res.disasm_text, &out_shader->disasm_bytes);
