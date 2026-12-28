@@ -10858,6 +10858,39 @@ static inline bool nm_v2_diag_active() {
 } while (0)
 #endif
 
+#if !TARGET_OS_OSX && !NM_V2_ADVERTISE_EXTENDED_XR10
+static inline MTLPixelFormat nm_v2_downgrade_xr10_format(MTLPixelFormat fmt) {
+    switch (static_cast<uint64_t>(fmt)) {
+        case 552ULL: /* MTLPixelFormatBGRA10_XR */
+        case 554ULL: /* MTLPixelFormatBGR10_XR */
+            return MTLPixelFormatBGRA8Unorm;
+        case 553ULL: /* MTLPixelFormatBGRA10_XR_sRGB */
+        case 555ULL: /* MTLPixelFormatBGR10_XR_sRGB */
+            return MTLPixelFormatBGRA8Unorm_sRGB;
+        default:
+            return fmt;
+    }
+}
+
+static void nm_v2_install_ca_metal_layer_xr10_hook(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *dis = getenv("NM_V2_DISABLE_CAMETALLAYER_XR10_DOWNGRADE");
+        if (dis && dis[0] != '\0' && dis[0] != '0') return;
+        Class cls = objc_getClass("CAMetalLayer");
+        static SEL sel = sel_registerName("setPixelFormat:");
+        Method m = cls ? class_getInstanceMethod(cls, sel) : nullptr;
+        if (!m || method_getNumberOfArguments(m) != 3) return;
+        static auto origSetFmt =
+            reinterpret_cast<void (*)(id, SEL, MTLPixelFormat)>(method_getImplementation(m));
+        method_setImplementation(m, imp_implementationWithBlock(^(id selfObj, MTLPixelFormat fmt) {
+            const MTLPixelFormat mapped = nm_v2_downgrade_xr10_format(fmt);
+            origSetFmt(selfObj, sel, mapped);
+        }));
+    });
+}
+#endif
+
 static inline NmV2Device *nm_v2_dev_ptr(id device, NMV2BackendBox *box) {
     if (box && box->_dev) return box->_dev;
     NMV2DeviceState *st = nm_v2_state(device);
@@ -17616,12 +17649,18 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
     const BOOL isPvrtcView = (_isPvrtcEmulated && nm_v2_is_pvrtc_mtl_format(pixelFormat));
     const bool xr10View = _xr10FP16 && parentFmt == NM_FMT_RGBA16_FLOAT &&
         pixelFormat == _desc.pixelFormat && nm_v2_xr10::usesFP16(pixelFormat);
+#if !TARGET_OS_OSX && !NM_V2_ADVERTISE_EXTENDED_XR10
+    const MTLPixelFormat effViewMtlFmt = (!xr10View && !nm_v2_xr10::usesFP16(pixelFormat))
+        ? nm_v2_downgrade_xr10_format(pixelFormat) : pixelFormat;
+#else
+    const MTLPixelFormat effViewMtlFmt = pixelFormat;
+#endif
     const uint16_t viewFmt = xr10View ? parentFmt : isX32Stencil8View
         ? (uint16_t)NM_FMT_STENCIL8
         : (isD32PlaneView ? (uint16_t)NM_FMT_DEPTH32_FLOAT
                           : (isPvrtcView
                              ? (uint16_t)(nm_v2_pvrtc_is_srgb(pixelFormat) ? NM_FMT_RGBA8_UNORM_SRGB : NM_FMT_RGBA8_UNORM)
-                             : nm_v2_map_mtl_pixel_format((uint64_t)pixelFormat)));
+                             : nm_v2_map_mtl_pixel_format((uint64_t)effViewMtlFmt)));
     if (viewFmt == NM_FMT_NONE || parentFmt == NM_FMT_NONE) {
         NM_V2_XR10_EVENT(_device, 4, pixelFormat, _desc.width, _desc.height, _bytesPerRow, parentFmt);
         nm_v2_oslog_err("newTextureView:%lu -> nil (unmapped_fmt view=%u parent=%u parentMtl=%lu)",
@@ -42025,6 +42064,21 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
         return texture;
     }
 
+#if !TARGET_OS_OSX && !NM_V2_ADVERTISE_EXTENDED_XR10
+    if (!nm_v2_xr10::usesFP16(desc.pixelFormat) &&
+        nm_v2_downgrade_xr10_format(desc.pixelFormat) != desc.pixelFormat &&
+        desc.storageMode == MTLStorageModePrivate &&
+        desc.textureType == MTLTextureType2D) {
+        MTLTextureDescriptor *physical = [desc copy];
+        physical.pixelFormat = nm_v2_downgrade_xr10_format(desc.pixelFormat);
+        NMV2Texture *texture = (NMV2Texture *)[self newTextureWithDescriptor:physical];
+        if (texture) {
+            texture->_desc = [desc copy];
+        }
+        return texture;
+    }
+#endif
+
     if (nm_v2_is_pvrtc_mtl_format(desc.pixelFormat) && sampleCount == 1) {
         MTLTextureDescriptor *backedDesc = [desc copy];
         backedDesc.pixelFormat = nm_v2_pvrtc_is_srgb(desc.pixelFormat)
@@ -47918,8 +47972,13 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         if (!ca || ca.pixelFormat == MTLPixelFormatInvalid) continue;
         // Match the storage used for both compositor scratch targets and
         // approved display surfaces when configuring GMEM and blending.
-        const MTLPixelFormat physical = nm_v2_xr10::usesFP16(ca.pixelFormat)
+        MTLPixelFormat physical = nm_v2_xr10::usesFP16(ca.pixelFormat)
             ? MTLPixelFormatRGBA16Float : ca.pixelFormat;
+#if !TARGET_OS_OSX && !NM_V2_ADVERTISE_EXTENDED_XR10
+        if (!nm_v2_xr10::usesFP16(ca.pixelFormat)) {
+            physical = nm_v2_downgrade_xr10_format(physical);
+        }
+#endif
         const uint16_t mapped = nm_v2_map_mtl_pixel_format((uint64_t)physical);
         if (nm_v2_diag_active() && mapped != NM_FMT_NONE) {
             const uint64_t rfmt = (uint64_t)ca.pixelFormat;
@@ -50103,6 +50162,9 @@ static Class nm_v2_metal_device_class(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         nm_v2_register_spi_protocols();
+#if !TARGET_OS_OSX && !NM_V2_ADVERTISE_EXTENDED_XR10
+        nm_v2_install_ca_metal_layer_xr10_hook();
+#endif
         Class base = objc_getClass("_MTLDevice");
         if (!base) base = [NSObject class];
         Class cls = objc_allocateClassPair(base, "NMV2MetalDevice", 0);

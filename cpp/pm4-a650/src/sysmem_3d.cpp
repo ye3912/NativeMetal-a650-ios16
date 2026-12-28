@@ -1495,15 +1495,20 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
     // A6XX RB_CCU_CNTL (0x8e07) is NOT split into RB_CCU_CACHE_CNTL: always restore the
     // canonical A650 SYSMEM CCU layout (color_off=0x30000, FULL) with WFI + PKT4 on SYSMEM
     // pass begin so a preceding GMEM pass (0x114000, QUARTER) can never leave stale CCU bounds.
-    {
-        /* Mesa tu_emit_cache_flush_ccu<A6XX> (tu_cmd_buffer.cc:676-737): always flush+invalidate
-         * CCU and wait idle before writing RB_CCU_CNTL (0x8e07) when dirty or switching modes. */
-        const bool need_ccu_flush =
-            !writer.ccu_cntl_emitted() ||
-            ((writer.dirty_domains() &
-              (IbWriter::NM_DIRTY_CCU_COLOR | IbWriter::NM_DIRTY_CCU_DEPTH | IbWriter::NM_DIRTY_BLIT_CACHE)) != 0u);
-        st = emit_a650_ccu_transition(writer, false, need_ccu_flush);
-        if (st != NM_EMIT_OK) return st;
+    if (writer.is_a650()) {
+        /* Exact Mesa tu_emit_cache_flush_ccu<A6XX> (tu_cmd_buffer.cc:708-731):
+         * ONLY flush+invalidate CCU, WFI, and reprogram RB_CCU_CNTL (0x8e07) when actually
+         * transitioning into SYSMEM from GMEM or uninitialized state (mode_changed).
+         * Consecutive SYSMEM passes keep the 1 MiB Color CCU hot; inter-pass hazards are
+         * handled by FastSync barriers (emit_a740_barrier_ex). */
+        const bool mode_changed = (writer.a650_ccu_mode() != 0) || !writer.ccu_cntl_emitted();
+        if (mode_changed) {
+            const bool dirty_ccu =
+                (writer.dirty_domains() &
+                 (IbWriter::NM_DIRTY_CCU_COLOR | IbWriter::NM_DIRTY_CCU_DEPTH | IbWriter::NM_DIRTY_BLIT_CACHE)) != 0u;
+            st = emit_a650_ccu_transition(writer, false, !writer.ccu_cntl_emitted() || dirty_ccu);
+            if (st != NM_EMIT_OK) return st;
+        }
     }
 
     // Canonical A740 Sysmem CCU layout (0x180000 FULL, matching Mesa tu_cmd_buffer.cc:660-678,
