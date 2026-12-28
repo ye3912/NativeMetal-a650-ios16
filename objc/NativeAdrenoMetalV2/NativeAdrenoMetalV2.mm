@@ -18797,6 +18797,9 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
     const MTLTextureUsage usage = desc.usage;
     const BOOL isRt = (usage & MTLTextureUsageRenderTarget) != 0;
     const BOOL isStorage = (usage & MTLTextureUsageShaderWrite) != 0;
+    const BOOL a650UbwcHazard =
+        (chipId == NM_ADRENO650_CHIP_ID) &&
+        (isStorage || ((usage & MTLTextureUsagePixelFormatView) != 0));
     const BOOL isCpuAccessibleMode = nm_v2_cpu_accessible_storage(desc.storageMode);
     const BOOL sharedRtAllowed =
         (nm_v2_shared_rt_ubwc_allowed(chipId) && isCpuAccessibleMode &&
@@ -18826,7 +18829,7 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
         const BOOL isSmallHeapRt =
             ((uint64_t)desc.width * (uint64_t)desc.height) < 32768ULL;
         const BOOL wantUbwc =
-            !sDisableHeapUbwc && !isSmallHeapRt &&
+            !sDisableHeapUbwc && !a650UbwcHazard && !isSmallHeapRt &&
             ((isRt && (!isStorage || !sDisableHeapStorageUbwc)) ||
              (!isRt && isStorage && allowHeapCsOnlyUbwc && !isSmallCsOnly));
         if (wantUbwc) {
@@ -18849,7 +18852,7 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
         desc.width <= 512 && desc.height <= 512;
     const BOOL isSmallHeapMipRt =
         ((uint64_t)desc.width * (uint64_t)desc.height) < 32768ULL;
-    if (nm_v2_multimip_ubwc_enabled() && !sDisableHeapUbwc && !isSmallHeapMipRt &&
+    if (nm_v2_multimip_ubwc_enabled() && !sDisableHeapUbwc && !a650UbwcHazard && !isSmallHeapMipRt &&
         (mips > 1 || slices > 1) &&
         nm_v2_is_tiled63_color_tex_type(desc.textureType) &&
         (desc.storageMode == MTLStorageModePrivate || desc.storageMode == MTLStorageModeMemoryless || sharedRtAllowed) &&
@@ -42110,8 +42113,11 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
          ((desc.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite |
                          MTLTextureUsagePixelFormatView)) == 0));
     NmA740Ubwc4Layout ubwc{};
+    const BOOL a650UbwcHazard =
+        (chipId == NM_ADRENO650_CHIP_ID) &&
+        ((desc.usage & (MTLTextureUsageShaderWrite | MTLTextureUsagePixelFormatView)) != 0);
     const BOOL ubwcEligible =
-        !sDisableUbwc &&
+        !sDisableUbwc && !a650UbwcHazard &&
         (is2dOrMsaa || isDepthArrayUbwc || is3dUbwc) &&
         mips == 1 && (layers == 1 || isDepthArrayUbwc || is3dUbwc) &&
         desc.width >= NM_A740_UBWC_MIN_WIDTH &&
@@ -42413,7 +42419,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
             nm_v2_small_cs_tile63_enabled(chipId) &&
             desc.width <= 512 && desc.height <= 512;
         NmA740Ubwc4MipLayout ubwcMip{};
-        if (nm_v2_multimip_ubwc_enabled() && !sDisableUbwc &&
+        if (nm_v2_multimip_ubwc_enabled() && !sDisableUbwc && !a650UbwcHazard &&
             isRtOrStorage && !isSmallCsOnlyMip && (isPrivOrMem || isSharedRtUbwc) &&
             nm_v2_is_tiled63_color_tex_type(desc.textureType) &&
             desc.width >= NM_A740_UBWC_MIN_WIDTH && desc.height >= 16 &&

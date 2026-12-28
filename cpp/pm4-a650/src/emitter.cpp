@@ -2064,6 +2064,21 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
 
     // Shared render-pass inner command emitter used for both direct Sysmem emission
     // and single-pass GMEM draw-body recording (replayed across tiles without duplication).
+    auto compute_a650_rb_flags = [](const NmRenderPassBeginPayload &rpb,
+                                    uint8_t &out_mrts, bool &out_depth) {
+        out_mrts = 0u;
+        for (uint32_t fi = 0u; fi < rpb.color_count && fi < 8u; ++fi) {
+            const auto &att = rpb.colors[fi];
+            if (att.pixel_format != NM_FMT_NONE &&
+                att.layout == NM_LAYOUT_UBWC_4 && att.va != 0) {
+                out_mrts |= static_cast<uint8_t>(1u << fi);
+            }
+        }
+        out_depth = rpb.has_depth_stencil &&
+            rpb.depth_stencil.pixel_format != NM_FMT_STENCIL8 &&
+            rpb.depth_stencil.layout == NM_LAYOUT_UBWC_4 &&
+            rpb.depth_stencil.va != 0;
+    };
     auto emit_render_pass_inner_cmd = [&](IbWriter &dst_writer, uint32_t idx, bool record_only,
                                           PassInnerState &pstate) -> NmEmitStatus {
         const auto &c = commands[idx];
@@ -2364,7 +2379,10 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     rs = dst_writer.emit_reg32(GRAS_SU_DEPTH_PLANE_CNTL(A6XX, .z_mode = A6XX_LATE_Z));
                     if (rs != NM_EMIT_OK) return rs;
                     rs = dst_writer.emit_reg32(RB_RENDER_CNTL(
-                        A6XX, .fs_disable = false, .raster_mode = TYPE_TILED, .raster_direction = LR_TB));
+                        A6XX, .ccusinglecachelinesize = 2u, .fs_disable = false,
+                        .raster_mode = TYPE_TILED, .raster_direction = LR_TB,
+                        .flag_depth = dst_writer.is_a650() ? dst_writer.a650_rb_flag_depth() : false,
+                        .flag_mrts = dst_writer.is_a650() ? dst_writer.a650_rb_flag_mrts() : 0u));
                     if (rs != NM_EMIT_OK) return rs;
                     rs = dst_writer.emit_reg32((struct fd_reg_pair){.reg = 0xFFFFu, .value = 0u});
                     if (rs != NM_EMIT_OK) return rs;
@@ -2467,7 +2485,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         pstate.pass_raster_order_feedback || (reads_fb && pstate.pass_has_ubwc_color);
                     if (want_flush != pstate.single_prim_flush_active) {
                         const auto fb_prim_mode =
-                            dst_writer.is_a750() ? FLUSH_PER_OVERLAP_AND_OVERWRITE : FLUSH_PER_OVERLAP;
+                            (dst_writer.is_a750() || dst_writer.is_a650()) ? FLUSH_PER_OVERLAP_AND_OVERWRITE : FLUSH_PER_OVERLAP;
                         const auto gras_sc = GRAS_SC_CNTL(
                             A6XX,
                             .single_prim_mode = want_flush ? fb_prim_mode : NO_FLUSH,
@@ -4571,6 +4589,11 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             body_scratch.clear_dirty_domains();
                             body_scratch.set_pass_dirty_profile(
                                 rp.color_count > 0u, rp.has_depth_stencil != 0u, pass_has_uav_writes);
+                            {
+                                uint8_t fm = 0u; bool fd = false;
+                                compute_a650_rb_flags(rp, fm, fd);
+                                body_scratch.set_a650_rb_render_ubwc(fm, fd);
+                            }
                             gmem_pstate = PassInnerState{};
                             gmem_pstate.rt_w = rp.render_width;
                             gmem_pstate.rt_h = rp.render_height;
@@ -5325,6 +5348,11 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                         (cand_rp.depth_stencil.pixel_format == NM_FMT_STENCIL8 ||
                                          cand_rp.depth_stencil.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8);
                                     p2_pstate.color_count = cand_rp.color_count;
+                                    {
+                                        uint8_t p2_fm = 0u; bool p2_fd = false;
+                                        compute_a650_rb_flags(cand_rp, p2_fm, p2_fd);
+                                        cand_seam_p2_w.set_a650_rb_render_ubwc(p2_fm, p2_fd);
+                                    }
                                     p2_pstate.fb_load_offsets = &cand_p2_fb_load_offsets;
                                     for (uint32_t j = next_ci + 1u; s_st == NM_EMIT_OK && j < end2; ++j) {
                                         s_st = emit_render_pass_inner_cmd(cand_seam_p2_w, j, true, p2_pstate);
@@ -6096,6 +6124,11 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                 bin_pstate.has_stencil_plane = gmem_pstate.has_stencil_plane;
                                 bin_pstate.color_count = rp.color_count;
                                 bin_pstate.binning_only = true;
+                                {
+                                    uint8_t fm = 0u; bool fd = false;
+                                    compute_a650_rb_flags(rp, fm, fd);
+                                    bin_scratch.set_a650_rb_render_ubwc(fm, fd);
+                                }
                                 if (gmem_lrz_eligible && si == 0u) {
                                     bin_pstate.lrz.active = true;
                                     bin_pstate.lrz.valid = true;
@@ -6263,6 +6296,11 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                 sds_pstate.color_count = rp.color_count;
                                 sds_pstate.fb_load_offsets = &sds_fb_load_offsets;
                                 sds_pstate.per_draw_sds = &body_sds_ctx;
+                                {
+                                    uint8_t fm = 0u; bool fd = false;
+                                    compute_a650_rb_flags(rp, fm, fd);
+                                    sds_scratch.set_a650_rb_render_ubwc(fm, fd);
+                                }
                                 if (gmem_lrz_eligible && si == 0u) {
                                     sds_pstate.lrz.active = true;
                                     sds_pstate.lrz.valid = true;

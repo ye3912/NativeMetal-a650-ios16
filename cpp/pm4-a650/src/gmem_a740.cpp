@@ -1798,16 +1798,30 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
     st = writer.emit_pkt7(CP_SKIP_IB2_ENABLE_LOCAL, &skip_ib2_off, 1);
     if (st != NM_EMIT_OK) return st;
 
+    uint8_t gmem_flag_mrts = 0u;
+    for (uint32_t i = 0u; i < rp.color_count && i < 8u; ++i) {
+        const auto &att = rp.colors[i];
+        if (att.pixel_format != NM_FMT_NONE && att.layout == NM_LAYOUT_UBWC_4 && att.va != 0) {
+            gmem_flag_mrts |= static_cast<uint8_t>(1u << i);
+        }
+    }
+    const bool gmem_flag_depth =
+        rp.has_depth_stencil && rp.depth_stencil.pixel_format != NM_FMT_STENCIL8 &&
+        rp.depth_stencil.layout == NM_LAYOUT_UBWC_4 && rp.depth_stencil.va != 0;
+    writer.set_a650_rb_render_ubwc(gmem_flag_mrts, gmem_flag_depth);
     const auto rb_render = RB_RENDER_CNTL(
         A6XX,
+        .ccusinglecachelinesize = 2u,
         .fs_disable = false,
         .raster_mode = TYPE_TILED,
         .raster_direction = LR_TB,
+        .flag_depth = writer.is_a650() ? gmem_flag_depth : false,
+        .flag_mrts = writer.is_a650() ? gmem_flag_mrts : 0u,
     );
     const auto gras_render_init = (struct fd_reg_pair){.reg = 0xFFFFu, .value = 0u};
     const auto sp_render_init = (struct fd_reg_pair){.reg = 0xFFFFu, .value = 0u};
     const auto fb_prim_mode =
-        writer.is_a750() ? FLUSH_PER_OVERLAP_AND_OVERWRITE : FLUSH_PER_OVERLAP;
+        (writer.is_a750() || writer.is_a650()) ? FLUSH_PER_OVERLAP_AND_OVERWRITE : FLUSH_PER_OVERLAP;
     const auto gras_sc = GRAS_SC_CNTL(
         A6XX,
         .single_prim_mode = raster_order_feedback ? fb_prim_mode : NO_FLUSH,

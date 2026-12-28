@@ -1402,7 +1402,7 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
         writer.sysmem_fast_chain();
     if (use_fast_chain) {
         const enum a6xx_single_prim_mode fc_rof_mode =
-            writer.is_a750() ? FLUSH_PER_OVERLAP_AND_OVERWRITE : FLUSH_PER_OVERLAP;
+            (writer.is_a750() || writer.is_a650()) ? FLUSH_PER_OVERLAP_AND_OVERWRITE : FLUSH_PER_OVERLAP;
         const auto gras_sc_fc = GRAS_SC_CNTL(
             A6XX,
             .single_prim_mode = raster_order_feedback ? fc_rof_mode : NO_FLUSH,
@@ -1429,6 +1429,23 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
         const enum a3xx_color_swap eff_sw0 = (tile0 != TILE6_LINEAR) ? WZYX : sw0;
         const uint64_t pixel_va0 = ubwc0 ? color_pixel_va[0] : att0.va;
         const uint64_t flag_va0 = ubwc0 ? color_flag_va[0] : 0ULL;
+        if (writer.is_a650()) {
+            const uint8_t fc_flag_mrts = ubwc0 ? 1u : 0u;
+            if (writer.a650_rb_flag_mrts() != fc_flag_mrts || writer.a650_rb_flag_depth()) {
+                writer.set_a650_rb_render_ubwc(fc_flag_mrts, false);
+                const auto rb_render_fc = RB_RENDER_CNTL(
+                    A6XX,
+                    .ccusinglecachelinesize = 2u,
+                    .fs_disable = false,
+                    .raster_mode = TYPE_TILED,
+                    .raster_direction = LR_TB,
+                    .flag_depth = false,
+                    .flag_mrts = fc_flag_mrts,
+                );
+                NmEmitStatus rfc = writer.emit_reg32(rb_render_fc);
+                if (rfc != NM_EMIT_OK) return rfc;
+            }
+        }
         const auto info0 = RB_MRT_BUF_INFO(
             A6XX, 0, .color_format = hw_fmt0, .color_tile_mode = tile0,
             .color_swap = eff_sw0, .losslesscompen = ubwc0);
@@ -1521,18 +1538,29 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
 
 
 ;
+    uint8_t a650_flag_mrts = 0u;
+    for (uint32_t i = 0u; i < pl.color_count && i < 8u; ++i) {
+        if (pl.colors[i].pixel_format != NM_FMT_NONE && color_is_ubwc[i]) {
+            a650_flag_mrts |= static_cast<uint8_t>(1u << i);
+        }
+    }
+    const bool a650_flag_depth = pl.has_depth_stencil && !ds_is_s8_only && ds_is_ubwc;
+    writer.set_a650_rb_render_ubwc(a650_flag_mrts, a650_flag_depth);
     const auto rb_render = RB_RENDER_CNTL(
         A6XX,
+        .ccusinglecachelinesize = 2u,
         .fs_disable = false,
         .raster_mode = TYPE_TILED,
         .raster_direction = LR_TB,
+        .flag_depth = writer.is_a650() ? a650_flag_depth : false,
+        .flag_mrts = writer.is_a650() ? a650_flag_mrts : 0u,
     );
     const auto gras_render_init = (struct fd_reg_pair){.reg = 0xFFFFu, .value = 0u};
     const auto sp_render_init = (struct fd_reg_pair){.reg = 0xFFFFu, .value = 0u};
     // Mesa Turnip tu_pipeline.cc (a7xx has_coherent_ubwc_flag_caches): Adreno 740 uses
     // FLUSH_PER_OVERLAP (0x3) for feedback loops rather than FLUSH_PER_OVERLAP_AND_OVERWRITE (0x1).
     const auto fb_prim_mode =
-        writer.is_a750() ? FLUSH_PER_OVERLAP_AND_OVERWRITE : FLUSH_PER_OVERLAP;
+        (writer.is_a750() || writer.is_a650()) ? FLUSH_PER_OVERLAP_AND_OVERWRITE : FLUSH_PER_OVERLAP;
     const auto gras_sc = GRAS_SC_CNTL(
         A6XX,
         .single_prim_mode = raster_order_feedback ? fb_prim_mode : NO_FLUSH,
@@ -2772,9 +2800,12 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
         (fs_empty || !has_enabled_color_writes);
     const auto rb_render_pso = RB_RENDER_CNTL(
         A6XX,
+        .ccusinglecachelinesize = 2u,
         .fs_disable = disable_fs,
         .raster_mode = TYPE_TILED,
         .raster_direction = LR_TB,
+        .flag_depth = writer.is_a650() ? writer.a650_rb_flag_depth() : false,
+        .flag_mrts = writer.is_a650() ? writer.a650_rb_flag_mrts() : 0u,
     );
     const auto gras_render_pso = (struct fd_reg_pair){.reg = 0xFFFFu, .value = 0u};
     const auto sp_render_pso = (struct fd_reg_pair){.reg = 0xFFFFu, .value = 0u};

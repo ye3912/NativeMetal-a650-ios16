@@ -1384,9 +1384,9 @@ NmEmitStatus nm_a740_pack_texture_descriptor_ex(const NmA740TextureDescParams *p
          params->pixel_format == NM_FMT_DEPTH32_FLOAT ||
          params->pixel_format == NM_FMT_STENCIL8 ||
          params->pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8);
-    if (is_tiled63 ||
-        (is_ubwc && (is_depth_stencil_fmt || mips > 1u || explicit_ubwc ||
-                     params->tex_type == NM_A740_TEX_3D))) {
+    // Adreno 650 (a6xx_gen3) has has_ubwc_linear_mipmap_fallback = false (Mesa fd6_layout.c:167):
+    // always set TILE_ALL on all TILE6_3 and UBWC surfaces.
+    if (is_tiled63 || is_ubwc) {
         out_dwords[3] |= A6XX_TEX_MEMOBJ_3_TILE_ALL;
     }
     out_dwords[4] = static_cast<uint32_t>(pixel_va & 0xFFFFFFFFULL);

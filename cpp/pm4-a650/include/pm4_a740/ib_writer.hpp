@@ -803,6 +803,12 @@ public:
     void set_sysmem_fast_gras_sc(uint32_t gras_sc_val) { sysmem_fast_gras_sc_ = gras_sc_val; }
     [[nodiscard]] uint32_t sysmem_fast_gras_sc() const { return sysmem_fast_gras_sc_; }
     void invalidate_sysmem_fast_chain() { sysmem_fast_chain_ = false; }
+    void set_a650_rb_render_ubwc(uint8_t flag_mrts, bool flag_depth) {
+        a650_rb_flag_mrts_ = flag_mrts;
+        a650_rb_flag_depth_ = flag_depth;
+    }
+    [[nodiscard]] uint8_t a650_rb_flag_mrts() const { return a650_rb_flag_mrts_; }
+    [[nodiscard]] bool a650_rb_flag_depth() const { return a650_rb_flag_depth_; }
     [[nodiscard]] uint32_t chip_id() const { return limits_.chip_id; }
     [[nodiscard]] bool is_a650() const { return limits_.chip_id == NM_ADRENO650_CHIP_ID; }
     [[nodiscard]] bool is_a750() const { return limits_.chip_id == NM_ADRENO750_CHIP_ID; }
@@ -915,6 +921,8 @@ private:
     bool ccu_cntl_emitted_ = false;
     uint8_t sysmem_mrt_dirty_mask_ = 0xFFu;
     bool sysmem_fast_chain_ = false;
+    uint8_t a650_rb_flag_mrts_ = 0u;
+    bool a650_rb_flag_depth_ = false;
     uint32_t sysmem_fast_gras_sc_ = 0u;
     bool concurrent_bin_active_ = false;
     int8_t last_vpc_attr_gmem_ = -1; // -1 = unknown, 0 = sysmem, 1 = gmem (caches A750 VPC_ATTR_BUF_GMEM_* + CP_THREAD_CONTROL)

@@ -215,6 +215,8 @@ void IbWriter::reset_scratch(uint32_t chip_id, uint32_t max_dwords) {
     sysmem_mrt_dirty_mask_ = 0xFFu;
     sysmem_fast_chain_ = false;
     sysmem_fast_gras_sc_ = 0u;
+    a650_rb_flag_mrts_ = 0u;
+    a650_rb_flag_depth_ = false;
     concurrent_bin_active_ = false;
     last_vpc_attr_gmem_ = -1;
     in_barrier_emit_ = false;
@@ -305,6 +307,8 @@ NmEmitStatus IbWriter::open_segment(bool is_continuation) {
     sysmem_mrt_dirty_mask_ = 0xFFu;
     sysmem_fast_chain_ = false;
     sysmem_fast_gras_sc_ = 0u;
+    a650_rb_flag_mrts_ = 0u;
+    a650_rb_flag_depth_ = false;
     concurrent_bin_active_ = false;
     last_vpc_attr_gmem_ = -1;
     ccu_color_multi_mrt_or_layered_ = false;
@@ -2440,7 +2444,7 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
         { .reg = REG_A6XX_PC_POWER_CNTL, .value = 2u },
         { .reg = REG_A6XX_VFD_POWER_CNTL, .value = 2u },
         // Mesa freedreno_devices.py:551 & tu_cmd_buffer.cc:2327-2352 (Adreno 650v2 a6xx_gen3):
-        A6XX_TPL1_DBG_ECO_CNTL(.dword = 0x01008000u),
+        A6XX_TPL1_DBG_ECO_CNTL(.dword = 0x00108000u),
         TPL1_UNKNOWN_B605(A6XX, .dword = 0x44u),
         { .reg = REG_A6XX_GRAS_DBG_ECO_CNTL, .value = 0x0u },
         A6XX_SP_CHICKEN_BITS(.dword = 0x00001400u),
@@ -2497,7 +2501,7 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
         A6XX_TPL1_PS_ROTATION_CNTL(.dword = 0u),
         A6XX_TPL1_PS_SWIZZLE_CNTL(.dword = 0u),
         A6XX_RB_MODE_CNTL(.dword = 0x00000010u),
-        GRAS_MODE_CNTL(A6XX, .dword = 0x2u),
+        GRAS_MODE_CNTL(A6XX, .dword = is_a650() ? 0x0u : 0x2u),
         A6XX_RB_UNKNOWN_8818(.dword = 0u),
         A6XX_RB_ALPHA_TEST_CNTL(.dword = 0u),
         (struct fd_reg_pair){.reg = 0xFFFFu, .value = 0u},
