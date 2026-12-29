@@ -5678,8 +5678,24 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         const bool vsc_indirect_ok =
                             !pass_has_indirect_draw ||
                             (limits.chip_id == NM_ADRENO750_CHIP_ID && !sDisableA750IndirectVsc);
+                        // r502: On A650 <=3-tile color-only pure 4-vert quad overdraw passes
+                        // (>=32 draws, e.g. 1K Texture Fillrate), HW-VSC binning + DDR stream
+                        // write + WFI adds pure overhead while culling 0 fullscreen quads.
+                        // Skip VSC and stay in on-chip 1.125 MiB GMEM. Opt out: NM_A650_QUAD_SKIP_VSC=0.
+                        static const bool sA650QuadSkipVsc = []() {
+                            const char *e = getenv("NM_A650_QUAD_SKIP_VSC");
+                            return !(e && e[0] == '0' && e[1] == '\0');
+                        }();
+                        const bool a650_quad_overdraw_skip_vsc =
+                            sA650QuadSkipVsc &&
+                            (limits.chip_id == NM_ADRENO650_CHIP_ID) &&
+                            !rp.has_depth_stencil &&
+                            (gmem_active_tiles <= 3u) &&
+                            (pass_draw_count >= 32u) &&
+                            (facts.total_verts <= static_cast<uint64_t>(pass_draw_count) * 4ULL);
                         const bool vsc_tile_draw_fit =
                             vsc_indirect_ok &&
+                            !a650_quad_overdraw_skip_vsc &&
                             pass_draw_count <= vsc_max_draws_limit(limits.chip_id) &&
                             ((gmem_active_tiles >= 3u && pass_draw_count >= 4u) ||
                              (gmem_active_tiles == 2u && pass_draw_count >= 8u));

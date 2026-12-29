@@ -931,6 +931,44 @@ static const char *nm_v2_system_air_cache_dir(void) {
 }
 #endif
 
+// r502: Background serial utility queue for disposable shader/PSO disk cache persistence.
+static inline dispatch_queue_t nm_v2_disk_cache_store_queue(void) {
+    static dispatch_queue_t sQueue = []() {
+        dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_autorelease_frequency(
+            dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0),
+            DISPATCH_AUTORELEASE_FREQUENCY_WORK_ITEM);
+        return dispatch_queue_create("org.blu-sharky.NativeAdrenoMetalV2.disk-cache-store", attr);
+    }();
+    return sQueue;
+}
+static std::atomic<uint32_t> sNmV2DiskCacheStoreInFlight{0u};
+static inline bool nm_v2_async_disk_cache_enabled(void) {
+#if defined(NM_V2_HOST_TEST)
+    return false;
+#else
+    static const bool sEn = []() {
+        const char *e = getenv("NM_SYNC_DISK_CACHE");
+        return !(e && e[0] != '\0' && e[0] != '0');
+    }();
+    return sEn;
+#endif
+}
+struct NmV2AsyncPsoStoreJob {
+    std::string dir;
+    bool metalNaming;
+    nm::pso_cache::Key key;
+    std::string rev;
+    nm::pso_cache::Record rec;
+};
+#if NM_V2_HAS_AIR_COMPILER && NM_V2_HAS_AIR_CACHE
+struct NmV2AsyncAirStoreJob {
+    std::string dir;
+    NmAirCacheKey key;
+    int metalNaming;
+    NmAirCompiledShader shader;
+};
+#endif
+
 static std::atomic<uint32_t> sPsoCacheQueries{0};
 static std::atomic<uint32_t> sPsoCacheHits{0};
 static std::atomic<uint32_t> sPsoCacheMisses{0};
@@ -21400,9 +21438,29 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
                         ast = NM_AIR_ERR_BACKEND_UNAVAILABLE;
                     }
                     if (ast == NM_AIR_OK && haveKey && cacheDir) {
-                        // Persist cold-compiled shaders into writable cacheDir using the exact
-                        // layout probed by nm_v2_pick_writable_cache_dir() (never touch read-only seedDir).
-                        (void)nm_air_cache_store_ex(cacheDir, &cacheKey, cacheMetalNaming ? 1 : 0, &compiled);
+                        // Persist cold-compiled shaders into writable cacheDir asynchronously on iOS
+                        // so cold shader compile never stalls on APFS disk I/O.
+                        bool queued = false;
+                        if (nm_v2_async_disk_cache_enabled() &&
+                            sNmV2DiskCacheStoreInFlight.load(std::memory_order_relaxed) < 64u) {
+                            auto *job = new (std::nothrow) NmV2AsyncAirStoreJob{
+                                std::string(cacheDir), cacheKey, cacheMetalNaming ? 1 : 0, NmAirCompiledShader{}};
+                            if (job && nm_air_shader_clone(&compiled, &job->shader) == NM_AIR_OK) {
+                                sNmV2DiskCacheStoreInFlight.fetch_add(1u, std::memory_order_relaxed);
+                                dispatch_async(nm_v2_disk_cache_store_queue(), ^{
+                                    (void)nm_air_cache_store_ex(job->dir.c_str(), &job->key, job->metalNaming, &job->shader);
+                                    nm_air_shader_free(&job->shader);
+                                    delete job;
+                                    sNmV2DiskCacheStoreInFlight.fetch_sub(1u, std::memory_order_relaxed);
+                                });
+                                queued = true;
+                            } else {
+                                delete job;
+                            }
+                        }
+                        if (!queued) {
+                            (void)nm_air_cache_store_ex(cacheDir, &cacheKey, cacheMetalNaming ? 1 : 0, &compiled);
+                        }
                     }
                     if (inFlight) {
                         bool hasWaiters = false;
@@ -49524,10 +49582,32 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
                 }
             }
             if (canStore) {
-                const nm::pso_cache::Status sst = nm::pso_cache::store(
-                    psoCacheDir, psoCacheMetalNaming != NO, psoDiskKey, psoCompilerRev, storeRec);
-                if (sst == nm::pso_cache::Status::Stored) {
-                    sPsoCacheStores.fetch_add(1u, std::memory_order_relaxed);
+                bool queued = false;
+                if (nm_v2_async_disk_cache_enabled() &&
+                    sNmV2DiskCacheStoreInFlight.load(std::memory_order_relaxed) < 64u) {
+                    auto *job = new (std::nothrow) NmV2AsyncPsoStoreJob{
+                        std::string(psoCacheDir), psoCacheMetalNaming != NO, psoDiskKey,
+                        std::string(psoCompilerRev), storeRec};
+                    if (job) {
+                        sNmV2DiskCacheStoreInFlight.fetch_add(1u, std::memory_order_relaxed);
+                        dispatch_async(nm_v2_disk_cache_store_queue(), ^{
+                            const nm::pso_cache::Status sst = nm::pso_cache::store(
+                                job->dir.c_str(), job->metalNaming, job->key, job->rev.c_str(), job->rec);
+                            if (sst == nm::pso_cache::Status::Stored) {
+                                sPsoCacheStores.fetch_add(1u, std::memory_order_relaxed);
+                            }
+                            delete job;
+                            sNmV2DiskCacheStoreInFlight.fetch_sub(1u, std::memory_order_relaxed);
+                        });
+                        queued = true;
+                    }
+                }
+                if (!queued) {
+                    const nm::pso_cache::Status sst = nm::pso_cache::store(
+                        psoCacheDir, psoCacheMetalNaming != NO, psoDiskKey, psoCompilerRev, storeRec);
+                    if (sst == nm::pso_cache::Status::Stored) {
+                        sPsoCacheStores.fetch_add(1u, std::memory_order_relaxed);
+                    }
                 }
             }
         }

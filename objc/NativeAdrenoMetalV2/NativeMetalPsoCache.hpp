@@ -334,6 +334,14 @@ inline bool write_all(int fd, const uint8_t *buf, size_t len) {
     return true;
 }
 
+inline bool strict_fsync_enabled() {
+    static const bool sStrict = []() {
+        const char *e = std::getenv("NM_CACHE_STRICT_FSYNC");
+        return e && e[0] != '\0' && e[0] != '0';
+    }();
+    return sStrict;
+}
+
 inline bool fsync_fd(int fd) {
 #if defined(F_FULLFSYNC) && (!defined(__APPLE__) || (defined(TARGET_OS_OSX) && TARGET_OS_OSX))
     if (::fcntl(fd, F_FULLFSYNC) == 0) return true;
@@ -718,8 +726,11 @@ inline Status store(const char *cache_dir,
         }
     }
 
+    // Atomic write+close+rename + SHA-256 verification on load is crash-safe for
+    // disposable PSO caches; skip blocking APFS fsync barriers by default.
+    const bool strict_sync = detail::strict_fsync_enabled();
     const bool wrote = detail::write_all(fd, file_buf.data(), file_buf.size());
-    const bool synced = wrote && detail::fsync_fd(fd);
+    const bool synced = wrote && (!strict_sync || detail::fsync_fd(fd));
     const bool closed = (::close(fd) == 0);
     if (!synced || !closed) {
         (void)::unlink(tmp_path.c_str());
@@ -730,10 +741,12 @@ inline Status store(const char *cache_dir,
         return Status::ErrIo;
     }
 
-    const int dfd = ::open(sub.c_str(), O_RDONLY | O_CLOEXEC);
-    if (dfd >= 0) {
-        (void)::fsync(dfd);
-        (void)::close(dfd);
+    if (strict_sync) {
+        const int dfd = ::open(sub.c_str(), O_RDONLY | O_CLOEXEC);
+        if (dfd >= 0) {
+            (void)::fsync(dfd);
+            (void)::close(dfd);
+        }
     }
     return Status::Stored;
 }

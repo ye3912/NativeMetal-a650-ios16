@@ -734,7 +734,7 @@ const char *nm_air_compiler_revision_for_chip(uint32_t chip_id) {
         static const std::string sA650Rev = []() {
             std::string r = nm_air_compiler_revision();
             const size_t p = r.find("-a750r3");
-            if (p != std::string::npos) r.replace(p, 7, "-a650r6");
+            if (p != std::string::npos) r.replace(p, 7, "-a650r7");
             if (a650_salu_disabled()) r += "-nosalu";
             const char *pe = std::getenv("NM_AIR_PEEPHOLE_EXPENSIVE_ALU");
             if (pe && pe[0] != '\0' && pe[0] != '0') r += "-peepexp";
