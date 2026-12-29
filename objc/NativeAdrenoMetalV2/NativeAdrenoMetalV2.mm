@@ -172,6 +172,7 @@ static inline kern_return_t nm_v2_mach_vm_region_recurse(vm_map_read_t target_ta
 #include "NativeMetalV2FFI.h"
 #include "NativeMetalXR10.h"
 #include "NativeMetalPsoCache.hpp"
+#include "NativeMetalMemCache.hpp"
 #include "native_metal/command_batch.h"
 #include "native_metal/resource_contract.h"
 #include "../../cpp/pm4-a740/include/pm4_a740/descriptors_a740.h"
@@ -969,7 +970,134 @@ struct NmV2AsyncAirStoreJob {
 };
 #endif
 
+static inline bool nm_v2_mem_cache_enabled(void) {
+#if defined(NM_V2_HOST_TEST)
+    return false;
+#else
+    static const bool sEn = []() {
+        const char *e = getenv("NM_DISABLE_MEM_CACHE");
+        return !(e && e[0] != '\0' && e[0] != '0');
+    }();
+    return sEn;
+#endif
+}
+
+using NmV2ByteVecPtr = std::shared_ptr<const std::vector<uint8_t>>;
+static nm::mem_cache::ByteLru<nm::mem_cache::Key32, NmV2ByteVecPtr, nm::mem_cache::Key32Hash>
+    sNmV2MslMemCache(256u, 8u * 1024u * 1024u);
+static nm::mem_cache::ByteLru<nm::mem_cache::ChipKey32, std::shared_ptr<const nm::pso_cache::Record>,
+                              nm::mem_cache::ChipKey32Hash>
+    sNmV2PsoMemCache(256u, 4u * 1024u * 1024u);
+
+#if NM_V2_HAS_AIR_COMPILER && NM_V2_HAS_AIR_CACHE
+struct NmV2AirOwnedShader {
+    NmAirCompiledShader shader{};
+    size_t approxBytes = 0u;
+    NmV2AirOwnedShader() = default;
+    NmV2AirOwnedShader(const NmV2AirOwnedShader &) = delete;
+    NmV2AirOwnedShader &operator=(const NmV2AirOwnedShader &) = delete;
+    ~NmV2AirOwnedShader() { nm_air_shader_free(&shader); }
+};
+static nm::mem_cache::ByteLru<nm::mem_cache::ChipKey32, std::shared_ptr<const NmV2AirOwnedShader>,
+                              nm::mem_cache::ChipKey32Hash>
+    sNmV2AirMemCache(256u, 16u * 1024u * 1024u);
+
+static inline size_t nm_v2_air_shader_approx_bytes(const NmAirCompiledShader &s) {
+    const NmAirReflection &r = s.reflection;
+    return sizeof(NmAirCompiledShader) + s.ir3_byte_count +
+           (size_t)r.binding_count * sizeof(NmAirBinding) +
+           (size_t)r.input_count * sizeof(NmAirIoSlot) +
+           (size_t)r.output_count * sizeof(NmAirIoSlot) +
+           (size_t)r.func_constant_count * sizeof(NmAirFuncConstInfo) +
+           (size_t)r.ubo_range_count * sizeof(NmAirUboRange) +
+           (size_t)r.inline_sampler_count * sizeof(NmAirInlineSamplerInfo) +
+           (size_t)r.imm_word_count * sizeof(uint32_t);
+}
+#endif
+
+static void nm_v2_trim_mem_caches(BOOL critical) {
+    if (critical) {
+        sNmV2MslMemCache.clear();
+        sNmV2PsoMemCache.clear();
+#if NM_V2_HAS_AIR_COMPILER && NM_V2_HAS_AIR_CACHE
+        sNmV2AirMemCache.clear();
+#endif
+    } else {
+        sNmV2MslMemCache.trim_to(64u);
+        sNmV2PsoMemCache.trim_to(64u);
+#if NM_V2_HAS_AIR_COMPILER && NM_V2_HAS_AIR_CACHE
+        sNmV2AirMemCache.trim_to(64u);
+#endif
+    }
+}
+
+[[maybe_unused]] static void nm_v2_msl_cache_write_file(const std::string &finalPath,
+                                       bool metalNaming,
+                                       const std::array<uint8_t, 32> &digest,
+                                       const NmV2ByteVecPtr &mtlbBytes) {
+    if (finalPath.empty() || !mtlbBytes || mtlbBytes->size() < 4u) return;
+    auto writeAll = [](int wfd, const uint8_t *p, size_t n) -> bool {
+        size_t off = 0u;
+        while (off < n) {
+            const ssize_t r = write(wfd, p + off, n - off);
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                return false;
+            }
+            off += (size_t)r;
+        }
+        return true;
+    };
+    const char *finalFs = finalPath.c_str();
+    if (metalNaming) {
+        const std::string tmpPath = finalPath + ".tmp";
+        const char *tmpFs = tmpPath.c_str();
+        int fd = open(tmpFs, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+        if (fd < 0 && errno == EEXIST) {
+            struct stat stTmp{};
+            if (stat(tmpFs, &stTmp) == 0 && (time(nullptr) - stTmp.st_mtime) > 30) {
+                (void)unlink(tmpFs);
+                fd = open(tmpFs, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+            }
+        }
+        if (fd >= 0) {
+            uint8_t hdr[4 + 32];
+            memcpy(hdr, "NMML", 4);
+            memcpy(hdr + 4, digest.data(), 32);
+            const bool ok = writeAll(fd, hdr, sizeof(hdr)) &&
+                            writeAll(fd, mtlbBytes->data(), mtlbBytes->size());
+            const bool closed = (close(fd) == 0);
+            if (!ok || !closed || rename(tmpFs, finalFs) != 0) {
+                (void)unlink(tmpFs);
+                if (nm_v2_log_cache_enabled()) {
+                    fprintf(stderr, "[NM-V2 pid=%d] msl_cache write failed (metal_naming) path=%s errno=%d\n",
+                            (int)getpid(), finalFs, errno);
+                }
+            }
+        }
+    } else {
+        char tmpBuf[1152];
+        const int n = snprintf(tmpBuf, sizeof(tmpBuf), "%s.tmp.%d.%u",
+                               finalFs, (int)getpid(), (unsigned)arc4random());
+        if (n > 0 && (size_t)n < sizeof(tmpBuf)) {
+            int fd = open(tmpBuf, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0644);
+            if (fd >= 0) {
+                const bool ok = writeAll(fd, mtlbBytes->data(), mtlbBytes->size());
+                const bool closed = (close(fd) == 0);
+                if (!ok || !closed || rename(tmpBuf, finalFs) != 0) {
+                    (void)unlink(tmpBuf);
+                    if (nm_v2_log_cache_enabled()) {
+                        fprintf(stderr, "[NM-V2 pid=%d] msl_cache write failed path=%s errno=%d\n",
+                                (int)getpid(), finalFs, errno);
+                    }
+                }
+            }
+        }
+    }
+}
+
 static std::atomic<uint32_t> sPsoCacheQueries{0};
+static std::atomic<uint32_t> sPsoCacheMemHits{0};
 static std::atomic<uint32_t> sPsoCacheHits{0};
 static std::atomic<uint32_t> sPsoCacheMisses{0};
 static std::atomic<uint32_t> sPsoCacheStores{0};
@@ -4486,7 +4614,7 @@ static inline uint64_t nm_v2_iosurface_evicting_headroom_bytes(void) {
 }
 static constexpr uint64_t kNMV2IoSurfaceIdleMaxSingleBytes = 64ULL * 1024ULL * 1024ULL;
 static inline NSUInteger nm_v2_pipeline_cache_max_entries(void) {
-    return nm_v2_is_window_server_proc() ? 256u : 128u;
+    return 256u;
 }
 // Locked lookup and single-entry eviction. Release a displaced pipeline
 // after unlocking because its teardown can re-enter the slab and BO pools.
@@ -4728,13 +4856,27 @@ static inline BOOL nm_v2_iosurface_idle_root_expired(NMV2IoSurfaceRoot *r, uint6
                     [strongSelf _purgeTransientBoPool];
                     [strongSelf _purgeSmallBufferSlabsForFault:NO];
                     [strongSelf _purgeOwnedBoPoolForFault:NO];
-                    __attribute__((objc_precise_lifetime)) NSMutableDictionary *dropPipelines = nil;
+                    const unsigned long mpFlags = dispatch_source_get_data(strongSelf->_ioSurfaceMemPressureSource);
+                    const BOOL isCriticalMp =
+                        ((mpFlags & (DISPATCH_MEMORYPRESSURE_CRITICAL | 0x20UL)) != 0UL);
+                    nm_v2_trim_mem_caches(isCriticalMp);
+                    __attribute__((objc_precise_lifetime)) NSMutableArray *dropPipelines = nil;
                     __attribute__((objc_precise_lifetime)) NSMutableDictionary *dropStitched = nil;
                     NMV2_LOCK(strongSelf) {
-                        if (strongSelf->_pipelineCache.count > 64u) {
-                            dropPipelines = strongSelf->_pipelineCache;
-                            strongSelf->_pipelineCache = [[NSMutableDictionary alloc] init];
-                            [strongSelf->_pipelineOrder removeAllObjects];
+                        const NSUInteger keepPipes = isCriticalMp ? 0u : 48u;
+                        if (strongSelf->_pipelineCache.count > (isCriticalMp ? 0u : 64u)) {
+                            dropPipelines = [[NSMutableArray alloc] init];
+                            while (strongSelf->_pipelineOrder.count > keepPipes) {
+                                NSString *oldKey = strongSelf->_pipelineOrder.firstObject;
+                                id oldVal = oldKey ? strongSelf->_pipelineCache[oldKey] : nil;
+                                if (oldVal) [dropPipelines addObject:oldVal];
+                                if (oldKey) [strongSelf->_pipelineCache removeObjectForKey:oldKey];
+                                [strongSelf->_pipelineOrder removeObjectAtIndex:0];
+                            }
+                            if (keepPipes == 0u && strongSelf->_pipelineCache.count > 0u) {
+                                [dropPipelines addObjectsFromArray:strongSelf->_pipelineCache.allValues];
+                                [strongSelf->_pipelineCache removeAllObjects];
+                            }
                         }
                         if (strongSelf->_stitchedLibCache.count > 0u) {
                             dropStitched = strongSelf->_stitchedLibCache;
@@ -21320,6 +21462,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
         const char *seedDir = nm_v2_bundle_air_seed_cache_dir();
         const bool captureDebug =
             ((req.flags & (NM_AIR_FLAG_CAPTURE_DISASM | NM_AIR_FLAG_CAPTURE_NIR)) != 0u);
+        static std::atomic<uint32_t> sAirCacheMemHits{0};
         static std::atomic<uint32_t> sAirCacheWritableHits{0};
         static std::atomic<uint32_t> sAirCacheSysHits{0};
         static std::atomic<uint32_t> sAirCachePackHits{0};
@@ -21329,13 +21472,31 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
         NmAirCacheKey cacheKey{};
         bool haveKey = false;
         bool cacheHit = false;
+        bool airMemHit = false;
+        const bool useAirMemCache = nm_v2_mem_cache_enabled();
         const uint32_t cacheChipId = st->_devInfo.chip_id ? st->_devInfo.chip_id : NM_AIR_CHIP_ADRENO_740;
-        if (!captureDebug && (cacheDir || sysCacheDir || seedPack || seedDir)) {
+        if (!captureDebug && (useAirMemCache || cacheDir || sysCacheDir || seedPack || seedDir)) {
             if (nm_air_cache_compute_key(cacheChipId, &req, &cacheKey) == NM_AIR_OK) {
                 haveKey = true;
             }
         }
-        if (haveKey && cacheDir) {
+        nm::mem_cache::ChipKey32 airMemKey{};
+        if (haveKey) {
+            airMemKey.chip_id = cacheChipId;
+            std::memcpy(airMemKey.bytes.data(), cacheKey.bytes, 32u);
+        }
+        if (haveKey && useAirMemCache) {
+            std::shared_ptr<const NmV2AirOwnedShader> memEntry;
+            if (sNmV2AirMemCache.get(airMemKey, memEntry) && memEntry) {
+                if (nm_air_shader_clone(&memEntry->shader, &compiled) == NM_AIR_OK) {
+                    ast = NM_AIR_OK;
+                    cacheHit = true;
+                    airMemHit = true;
+                    sAirCacheMemHits.fetch_add(1u, std::memory_order_relaxed);
+                }
+            }
+        }
+        if (!cacheHit && haveKey && cacheDir) {
             if (nm_air_cache_load_ex(cacheDir, cacheChipId, &cacheKey,
                                      cacheMetalNaming ? 1 : 0, &compiled) == NM_AIR_CACHE_HIT) {
                 ast = NM_AIR_OK;
@@ -21376,6 +21537,13 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
                 }
             }
         }
+        if (cacheHit && !airMemHit && haveKey && useAirMemCache) {
+            auto entry = std::make_shared<NmV2AirOwnedShader>();
+            if (nm_air_shader_clone(&compiled, &entry->shader) == NM_AIR_OK) {
+                entry->approxBytes = nm_v2_air_shader_approx_bytes(entry->shader);
+                sNmV2AirMemCache.put(airMemKey, entry, entry->approxBytes);
+            }
+        }
         if (!cacheHit) {
             sAirCacheColdMisses.fetch_add(1u, std::memory_order_relaxed);
         }
@@ -21383,8 +21551,9 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
             const uint32_t q = sAirCacheTotalQueries.fetch_add(1u, std::memory_order_relaxed) + 1u;
             if (q == 1u || (q & 31u) == 0u) {
                 os_log(nm_v2_os_log(),
-                       "nmv2-air-cache q=%u writable=%u sys=%u pack=%u seed=%u cold=%u dir=%{public}s",
+                       "nmv2-air-cache q=%u mem=%u writable=%u sys=%u pack=%u seed=%u cold=%u dir=%{public}s",
                        q,
+                       sAirCacheMemHits.load(std::memory_order_relaxed),
                        sAirCacheWritableHits.load(std::memory_order_relaxed),
                        sAirCacheSysHits.load(std::memory_order_relaxed),
                        sAirCachePackHits.load(std::memory_order_relaxed),
@@ -21436,6 +21605,13 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
                         [st _releaseAirCompiler:std::move(comp)];
                     } else {
                         ast = NM_AIR_ERR_BACKEND_UNAVAILABLE;
+                    }
+                    if (ast == NM_AIR_OK && haveKey && useAirMemCache) {
+                        auto entry = std::make_shared<NmV2AirOwnedShader>();
+                        if (nm_air_shader_clone(&compiled, &entry->shader) == NM_AIR_OK) {
+                            entry->approxBytes = nm_v2_air_shader_approx_bytes(entry->shader);
+                            sNmV2AirMemCache.put(airMemKey, entry, entry->approxBytes);
+                        }
                     }
                     if (ast == NM_AIR_OK && haveKey && cacheDir) {
                         // Persist cold-compiled shaders into writable cacheDir asynchronously on iOS
@@ -23921,6 +24097,10 @@ static NMV2Function *nm_v2_clone_compiled_function(NMV2Function *src) {
     fn->_directUboRefBufMask = src->_directUboRefBufMask;
     fn->_uboSlotMask = src->_uboSlotMask;
     memcpy(fn->_uboSlotSizes, src->_uboSlotSizes, sizeof(fn->_uboSlotSizes));
+    fn->_uboSpecCount = src->_uboSpecCount;
+    memcpy(fn->_uboSpecSlots, src->_uboSpecSlots, sizeof(fn->_uboSpecSlots));
+    memcpy(fn->_uboSpecOffsets, src->_uboSpecOffsets, sizeof(fn->_uboSpecOffsets));
+    memcpy(fn->_uboSpecValues, src->_uboSpecValues, sizeof(fn->_uboSpecValues));
     fn->_usedBufSlotMask = src->_usedBufSlotMask;
     fn->_directBindlessBufMask = src->_directBindlessBufMask;
     fn->_rwBufSlotMask = src->_rwBufSlotMask;
@@ -45889,7 +46069,7 @@ static NSString *nm_v2_msl_cache_path_and_digest(NSString *cacheKeyArgs,
     BOOL metalNaming = NO;
     NSString *cacheDir = nm_v2_msl_cache_dir(&metalNaming);
     if (outMetalSandboxNaming) *outMetalSandboxNaming = metalNaming;
-    if (!cacheDir || cacheDir.length == 0 || !sourceUtf8) return nil;
+    if (!sourceUtf8) return nil;
     CC_SHA256_CTX ctx;
     CC_SHA256_Init(&ctx);
     static const char kTag[] = "nm-v2-msl-v2\0";
@@ -45906,6 +46086,7 @@ static NSString *nm_v2_msl_cache_path_and_digest(NSString *cacheKeyArgs,
     if (outDigest) {
         memcpy(outDigest, digest, CC_SHA256_DIGEST_LENGTH);
     }
+    if (!cacheDir || cacheDir.length == 0) return nil;
     if (metalNaming) {
         // Match Chromium / macOS Seatbelt allow-metal-shader-cache regex:
         //   ^<dir>/com\.apple\.metal/[^/]+/libraries[0-9]*\.data(\.tmp)?$
@@ -46026,6 +46207,29 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
         uint8_t cacheDigest[CC_SHA256_DIGEST_LENGTH] = {0};
         BOOL metalNaming = NO;
         NSString *cachePath = nm_v2_msl_cache_path_and_digest(cacheKeyArgs, srcUtf8, cacheDigest, &metalNaming);
+        const bool useMslMemCache = nm_v2_mem_cache_enabled();
+        nm::mem_cache::Key32 mslMemKey{};
+        std::memcpy(mslMemKey.bytes.data(), cacheDigest, 32u);
+        if (useMslMemCache) {
+            NmV2ByteVecPtr memMtlb;
+            if (sNmV2MslMemCache.get(mslMemKey, memMtlb) && memMtlb && memMtlb->size() >= 4u) {
+                NSData *memData = [NSData dataWithBytes:memMtlb->data() length:memMtlb->size()];
+                NSError *memErr = nil;
+                id<MTLLibrary> memLib = [self _newLibraryFromMetallibNSData:memData error:&memErr];
+                if (memLib) {
+                    if ([memLib isKindOfClass:[NMV2Library class]]) {
+                        nm_v2_library_adopt_compile_options((NMV2Library *)memLib, options);
+                    }
+                    static std::atomic<uint64_t> sMslMemHits{0};
+                    const uint64_t mhits = sMslMemHits.fetch_add(1u, std::memory_order_relaxed) + 1u;
+                    if (nm_v2_log_cache_enabled() && (mhits == 1u || (mhits % 16u) == 0u)) {
+                        fprintf(stderr, "[NM-V2 pid=%d] msl_mem_cache hits=%llu\n",
+                                (int)getpid(), (unsigned long long)mhits);
+                    }
+                    return memLib;
+                }
+            }
+        }
         if (cachePath.length > 0) {
             // Read non-mmapped from writable cache dir to avoid SIGBUS on concurrent replacement.
             NSData *cached = [NSData dataWithContentsOfFile:cachePath options:0 error:nil];
@@ -46051,6 +46255,11 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
                 if (cachedLib) {
                     if ([cachedLib isKindOfClass:[NMV2Library class]]) {
                         nm_v2_library_adopt_compile_options((NMV2Library *)cachedLib, options);
+                    }
+                    if (useMslMemCache && cachedMtlb && cachedMtlb.length >= 4u) {
+                        const uint8_t *mb = (const uint8_t *)cachedMtlb.bytes;
+                        auto vec = std::make_shared<std::vector<uint8_t>>(mb, mb + cachedMtlb.length);
+                        sNmV2MslMemCache.put(mslMemKey, vec, vec->size());
                     }
                     static std::atomic<uint64_t> sMslHits{0};
                     const uint64_t hits = sMslHits.fetch_add(1u, std::memory_order_relaxed) + 1u;
@@ -46120,57 +46329,29 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
                     nm_v2_diag_logf("newLibraryWithSource warnings (in-process MTLCompiler): %.240s",
                                     warnings.UTF8String ?: "");
                 }
-                // Publish to disk cache strictly AFTER _newLibraryFromMetallibNSData: validates.
-                if (memcmp(metallib.bytes, "MTLB", 4) == 0 && cachePath.length > 0) {
-                    const char *finalFs = cachePath.fileSystemRepresentation;
-                    if (metalNaming) {
-                        NSString *tmpPath = [cachePath stringByAppendingString:@".tmp"];
-                        const char *tmpFs = tmpPath.fileSystemRepresentation;
-                        int fd = open(tmpFs, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
-                        if (fd < 0 && errno == EEXIST) {
-                            struct stat stTmp{};
-                            if (stat(tmpFs, &stTmp) == 0 && (time(nullptr) - stTmp.st_mtime) > 30) {
-                                (void)unlink(tmpFs);
-                                fd = open(tmpFs, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+                // Publish to in-memory + disk cache strictly AFTER _newLibraryFromMetallibNSData: validates.
+                if (memcmp(metallib.bytes, "MTLB", 4) == 0 && (useMslMemCache || cachePath.length > 0)) {
+                    const uint8_t *mb = (const uint8_t *)metallib.bytes;
+                    NmV2ByteVecPtr mtlbVec = std::make_shared<std::vector<uint8_t>>(mb, mb + metallib.length);
+                    if (useMslMemCache) {
+                        sNmV2MslMemCache.put(mslMemKey, mtlbVec, mtlbVec->size());
+                    }
+                    if (cachePath.length > 0) {
+                        const char *finalFs = cachePath.fileSystemRepresentation;
+                        if (finalFs && finalFs[0] != '\0') {
+                            std::string finalStr(finalFs);
+                            const bool mNaming = (metalNaming != NO);
+                            const std::array<uint8_t, 32> dig = mslMemKey.bytes;
+                            if (nm_v2_async_disk_cache_enabled() &&
+                                sNmV2DiskCacheStoreInFlight.load(std::memory_order_relaxed) < 64u) {
+                                sNmV2DiskCacheStoreInFlight.fetch_add(1u, std::memory_order_relaxed);
+                                dispatch_async(nm_v2_disk_cache_store_queue(), ^{
+                                    nm_v2_msl_cache_write_file(finalStr, mNaming, dig, mtlbVec);
+                                    sNmV2DiskCacheStoreInFlight.fetch_sub(1u, std::memory_order_relaxed);
+                                });
+                            } else {
+                                nm_v2_msl_cache_write_file(finalStr, mNaming, dig, mtlbVec);
                             }
-                        }
-                        if (fd >= 0) {
-                            uint8_t hdr[4 + CC_SHA256_DIGEST_LENGTH];
-                            memcpy(hdr, "NMML", 4);
-                            memcpy(hdr + 4, cacheDigest, CC_SHA256_DIGEST_LENGTH);
-                            auto writeAll = [](int wfd, const uint8_t *p, size_t n) -> bool {
-                                size_t off = 0;
-                                while (off < n) {
-                                    ssize_t r = write(wfd, p + off, n - off);
-                                    if (r < 0) {
-                                        if (errno == EINTR) continue;
-                                        return false;
-                                    }
-                                    off += (size_t)r;
-                                }
-                                return true;
-                            };
-                            const bool ok = writeAll(fd, hdr, sizeof(hdr)) &&
-                                            writeAll(fd, (const uint8_t *)metallib.bytes, metallib.length);
-                            const bool closed = (close(fd) == 0);
-                            if (!ok || !closed || rename(tmpFs, finalFs) != 0) {
-                                (void)unlink(tmpFs);
-                                if (nm_v2_log_cache_enabled()) {
-                                    fprintf(stderr, "[NM-V2 pid=%d] msl_cache write failed (metal_naming) path=%s errno=%d\n",
-                                            (int)getpid(), finalFs ?: "", errno);
-                                }
-                            }
-                        }
-                    } else {
-                        NSString *tmpFile = [NSString stringWithFormat:@"%@.tmp.%d.%u",
-                                             cachePath, (int)getpid(), arc4random()];
-                        if ([metallib writeToFile:tmpFile atomically:NO]) {
-                            if (rename(tmpFile.fileSystemRepresentation, finalFs) != 0) {
-                                unlink(tmpFile.fileSystemRepresentation);
-                            }
-                        } else if (nm_v2_log_cache_enabled()) {
-                            fprintf(stderr, "[NM-V2 pid=%d] msl_cache write failed path=%s\n",
-                                    (int)getpid(), finalFs ?: "");
                         }
                     }
                 }
@@ -48506,10 +48687,11 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     const BOOL psoFsAirCompiled = NO;
 #endif
 
-    // Compute deterministic 256-bit persistent PSO disk cache key (all immutable inputs; zero VAs/PIDs/timestamps).
+    // Compute deterministic 256-bit persistent PSO cache key (all immutable inputs; zero VAs/PIDs/timestamps).
+    const bool usePsoMemCache = nm_v2_mem_cache_enabled();
     nm::pso_cache::Key psoDiskKey{};
     bool havePsoDiskKey = false;
-    if (psoCacheDir && psoCompilerRev && psoCompilerRev[0] != '\0') {
+    if ((usePsoMemCache || psoCacheDir) && psoCompilerRev && psoCompilerRev[0] != '\0') {
         CC_SHA256_CTX pctx;
         CC_SHA256_Init(&pctx);
         static const char kPsoDomain[] = "NMPSOCACHE-V1";
@@ -48583,9 +48765,29 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     uint32_t sdsWords[1024];
     uint32_t sdsWritten = 0u;
     BOOL psoDiskHit = NO;
+    nm::mem_cache::ChipKey32 psoMemKey{};
     if (havePsoDiskKey) {
-        if (nm::pso_cache::load(psoCacheDir, psoCacheMetalNaming != NO, psoChipId,
+        psoMemKey.chip_id = psoChipId;
+        std::memcpy(psoMemKey.bytes.data(), psoDiskKey.bytes, 32u);
+        bool gotPsoRec = false;
+        if (usePsoMemCache) {
+            std::shared_ptr<const nm::pso_cache::Record> memRec;
+            if (sNmV2PsoMemCache.get(psoMemKey, memRec) && memRec && memRec->chip_id == psoChipId) {
+                cachedPsoRec = *memRec;
+                gotPsoRec = true;
+                sPsoCacheMemHits.fetch_add(1u, std::memory_order_relaxed);
+            }
+        }
+        if (!gotPsoRec && psoCacheDir &&
+            nm::pso_cache::load(psoCacheDir, psoCacheMetalNaming != NO, psoChipId,
                                 psoDiskKey, psoCompilerRev, cachedPsoRec) == nm::pso_cache::Status::Hit) {
+            gotPsoRec = true;
+            if (usePsoMemCache) {
+                sNmV2PsoMemCache.put(psoMemKey, std::make_shared<nm::pso_cache::Record>(cachedPsoRec),
+                                     sizeof(nm::pso_cache::Record));
+            }
+        }
+        if (gotPsoRec) {
             const BOOL linkageMatches =
                 ((cachedPsoRec.linkage.linked_from_air != 0u) == (expectedLinkedFromAir != NO));
             BOOL sdsOk = YES;
@@ -49581,7 +49783,11 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
                     canStore = false;
                 }
             }
-            if (canStore) {
+            if (canStore && usePsoMemCache) {
+                sNmV2PsoMemCache.put(psoMemKey, std::make_shared<nm::pso_cache::Record>(storeRec),
+                                     sizeof(nm::pso_cache::Record));
+            }
+            if (canStore && psoCacheDir) {
                 bool queued = false;
                 if (nm_v2_async_disk_cache_enabled() &&
                     sNmV2DiskCacheStoreInFlight.load(std::memory_order_relaxed) < 64u) {
@@ -49614,8 +49820,9 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         const uint32_t q = sPsoCacheQueries.fetch_add(1u, std::memory_order_relaxed) + 1u;
         if (q == 1u || (q & 31u) == 0u) {
             os_log(nm_v2_os_log(),
-                   "nmv2-pso-cache q=%u hit=%u miss=%u store=%u dir=%{public}s",
+                   "nmv2-pso-cache q=%u mem=%u hit=%u miss=%u store=%u dir=%{public}s",
                    q,
+                   sPsoCacheMemHits.load(std::memory_order_relaxed),
                    sPsoCacheHits.load(std::memory_order_relaxed),
                    sPsoCacheMisses.load(std::memory_order_relaxed),
                    sPsoCacheStores.load(std::memory_order_relaxed),
