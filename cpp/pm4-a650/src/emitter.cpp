@@ -4385,10 +4385,10 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                 // Adreno 650 (192 KiB Color CCU, 1.125 MiB GMEM, 3 MiB LLCC):
                                 // Large TILED/UBWC targets (>=512x512, 1-4 MiB = 5-21x A650's 192 KiB CCU)
                                 // thrash LPDDR5 in SYSMEM when cleared or overdrawn (e.g. 1K Texture Fillrate).
-                                // Keep vertex-light (<=64K verts) <=16-tile passes with fast BLIT_EVENT_STORE
+                                // Keep vertex-light (<=64K verts) <=10-tile passes with fast BLIT_EVENT_STORE
                                 // in on-chip 1.125 MiB GMEM (+ HW-VSC when >=4 draws), while keeping VS-heavy
-                                // (>64K verts, e.g. 150K Triangles), small UI (<512x512), and 1440x3168
-                                // fullscreen WindowServer (21 tiles) in SYSMEM. Opt out: NM_A650_SMART_GMEM=0.
+                                // (>64K verts, e.g. 150K Triangles), small UI (<512x512), and fullscreen
+                                // WindowServer (1125x2436=12 tiles / 1440x3168=18 tiles) in SYSMEM. Opt out: NM_A650_SMART_GMEM=0.
                                 static const bool sA650SmartGmem = []() {
                                     const char *e = getenv("NM_A650_SMART_GMEM");
                                     return !(e && e[0] == '0' && e[1] == '\0');
@@ -4399,7 +4399,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                     !any_color_uses_cp_blit_store && !has_indirect_draw &&
                                     (early_draw_count >= 1u && early_draw_count <= 2048u) &&
                                     (facts.total_verts <= 65536ULL) &&
-                                    (plan.total_tiles >= 1u && plan.total_tiles <= 16u) &&
+                                    (plan.total_tiles >= 1u && plan.total_tiles <= 10u) &&
                                     (early_rp_pixels >= 262144ULL) &&
                                     ((any_clear && !any_load) ||
                                      (early_draw_count >= 4u) ||
@@ -6053,7 +6053,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                     !p_any_cp_blit_store &&
                                     (pass_draw_count >= 1u && pass_draw_count <= 2048u) &&
                                     (facts.total_verts <= 65536ULL) &&
-                                    (gmem_active_tiles >= 1u && gmem_active_tiles <= 16u) &&
+                                    (gmem_active_tiles >= 1u && gmem_active_tiles <= 10u) &&
                                     (p_rp_pixels >= 262144ULL) &&
                                     ((p_any_clear && !p_any_load) ||
                                      (pass_draw_count >= 4u) ||
