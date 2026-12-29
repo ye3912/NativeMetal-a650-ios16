@@ -395,6 +395,45 @@ public:
         raw_a6xx_event_ = prev;
         return st;
     }
+    /* Exact Mesa tu6_emit_render_cntl<A6XX> (tu_cmd_buffer.cc:1013-1071):
+     * Adreno 650 (has_cp_reg_write=true) must write RB_RENDER_CNTL via CP_REG_WRITE(TRACK_RENDER_CNTL),
+     * and draw-time / draw_cs writes must be wrapped in CP_COND_REG_EXEC(RENDER_MODE, GMEM|SYSMEM)
+     * so replaying draws during BINNING_PASS never overwrites FS_DISABLE=1. */
+    NmEmitStatus emit_a650_rb_render_cntl(uint32_t cntl_val, bool cond_exec_guard) {
+        if (!is_a650()) {
+            return emit_reg32(RB_RENDER_CNTL(A6XX, .dword = cntl_val));
+        }
+        if (cond_exec_guard) {
+            const uint32_t cond[2] = {
+                CP_COND_REG_EXEC_0_MODE(RENDER_MODE) |
+                    CP_COND_REG_EXEC_0_GMEM |
+                    CP_COND_REG_EXEC_0_SYSMEM,
+                RENDER_MODE_CP_COND_REG_EXEC_1_DWORDS(4u),
+            };
+            NmEmitStatus st = emit_pkt7(CP_COND_REG_EXEC, cond, 2u);
+            if (st != NM_EMIT_OK) return st;
+        }
+        const uint32_t rw[3] = {
+            CP_REG_WRITE_0_TRACKER(TRACK_RENDER_CNTL),
+            RB_RENDER_CNTL(A6XX).reg,
+            cntl_val,
+        };
+        return emit_pkt7(CP_REG_WRITE, rw, 3u);
+    }
+    /* Exact Mesa tu6_write_lrz_reg (tu_lrz.cc:161-173):
+     * Adreno 650 (lrz_track_quirk=true) must write GRAS_LRZ_CNTL via CP_REG_WRITE(TRACK_LRZ). */
+    NmEmitStatus emit_a650_gras_lrz_cntl(struct fd_reg_pair reg) {
+        if (reg.reg == 0xFFFFu) return NM_EMIT_OK;
+        if (!is_a650()) {
+            return emit_reg32(reg);
+        }
+        const uint32_t rw[3] = {
+            CP_REG_WRITE_0_TRACKER(TRACK_LRZ),
+            reg.reg,
+            static_cast<uint32_t>(reg.value & 0xFFFFFFFFu),
+        };
+        return emit_pkt7(CP_REG_WRITE, rw, 3u);
+    }
 
     NM_PM4_ALWAYS_INLINE NmEmitStatus emit_pkt7(enum adreno_pm4_type3_packets opcode, const uint32_t *payload, uint32_t count) {
         if (__builtin_expect(count > 0x3FFFu || (count > 0u && !payload), 0)) {
@@ -590,6 +629,8 @@ public:
                 case CP_MODIFY_TIMESTAMP:
                 case CP_WAIT_TIMESTAMP:
                 case CP_COND_REG_EXEC:
+                case CP_REG_WRITE:
+                case CP_REG_TEST:
                     break;
                 case CP_WAIT_FOR_IDLE:
                     seg_had_lrz_flush_ = false;

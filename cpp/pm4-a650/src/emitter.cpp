@@ -109,7 +109,7 @@ bool hw_vsc_disabled(uint32_t chip_id) {
         return (env[0] == '0') ? 0 : 1;
     }();
     if (override_state >= 0) return override_state != 0;
-    return chip_id != NM_ADRENO750_CHIP_ID;
+    return chip_id != NM_ADRENO750_CHIP_ID && chip_id != NM_ADRENO650_CHIP_ID;
 }
 
 std::atomic<int> g_a740_gmem_clear_ubwc_override{-1};
@@ -1776,7 +1776,6 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
     PassOqState cur_pass_oq{};
     PassInnerState cur_pass_state{};
     bool gmem_ccu_active = false;
-    bool a650_ccu_just_cleaned = false;
     uint64_t batch_gmem_emitted = 0ULL;
     uint64_t batch_sysmem_emitted = 0ULL;
     uint64_t batch_a740_high_tile_demoted = 0ULL;
@@ -1965,8 +1964,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
             case NM_CMD_BIND_RENDER_PIPELINE:
                 // + SYSMEM SB6_FS_TEX load (9 dwords) after a framebuffer-fetch pipeline
                 // + optional SYSMEM GRAS_SC_CNTL single_prim_mode toggle (2 dwords)
-                // + Fast-Z RB/GRAS_SU/SP_RENDER_CNTL inline regs & S8 late-Z override (+12 dwords).
-                return ((c.inline_args[2] != 0ULL && c.inline_args[3] != 0ULL) ? 82u : 418u) +
+                // + Fast-Z RB/GRAS_SU/SP_RENDER_CNTL (CP_COND_REG_EXEC+CP_REG_WRITE on A650) & S8 override.
+                return ((c.inline_args[2] != 0ULL && c.inline_args[3] != 0ULL) ? 96u : 432u) +
                        ((bind_fb_fetch_mask(c) != 0u) ? 12u : 0u);
             case NM_CMD_SET_VIEWPORT_SCISSOR: {
                 const uint32_t cnt = (c.payload_bytes >= sizeof(NmViewportScissorPayload))
@@ -2002,7 +2001,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
     // reads across the removed seams, not reuse the first pass's flags.
     struct PassFacts {
         uint32_t end, first_work, last_work, draws, fb_mask, fb_barriers;
-        uint64_t sys_words;
+        uint64_t sys_words, total_verts;
         bool indirect, scissor, general_barrier, fb_before_barrier, has_pipe_bind;
     };
     auto inspect_pass = [&](uint32_t begin, uint32_t limit, bool fused) -> PassFacts {
@@ -2035,11 +2034,22 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 case NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT:
                     f.indirect = true;
                     [[fallthrough]];
-                case NM_CMD_DRAW_PRIMITIVES:
-                case NM_CMD_DRAW_INDEXED_PRIMITIVES:
+                case NM_CMD_DRAW_PRIMITIVES: {
                     if (pipe_fb && !f.fb_barriers) f.fb_before_barrier = true;
+                    const uint64_t vc = static_cast<uint32_t>(c.inline_args[1] >> 32);
+                    const uint64_t ic = std::max<uint64_t>(1u, static_cast<uint32_t>(c.inline_args[2] & 0xFFFFFFFFu));
+                    f.total_verts += vc * ic;
                     ++f.draws;
                     break;
+                }
+                case NM_CMD_DRAW_INDEXED_PRIMITIVES: {
+                    if (pipe_fb && !f.fb_barriers) f.fb_before_barrier = true;
+                    const uint64_t vc = static_cast<uint32_t>(c.inline_args[2] & 0xFFFFFFFFu);
+                    const uint64_t ic = std::max<uint64_t>(1u, static_cast<uint32_t>(c.inline_args[2] >> 32));
+                    f.total_verts += vc * ic;
+                    ++f.draws;
+                    break;
+                }
                 case NM_CMD_WRITE_TIMESTAMP: break;
                 default: continue;
             }
@@ -2312,7 +2322,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 if (!record_only) {
                     const uint32_t fb_load_budget = (reads_fb && pstate.fb_tex_count > 0u) ? 12u : 0u;
                     const uint32_t oq_z_budget = (pstate.oq_slot_idx >= 0) ? 4u : 0u;
-                    const uint32_t pipe_budget = ((eff_sds_va != 0ULL) ? 96u : 418u) + fb_load_budget + oq_z_budget;
+                    const uint32_t pipe_budget = ((eff_sds_va != 0ULL) ? 112u : 432u) + fb_load_budget + oq_z_budget;
                     rs = dst_writer.ensure_budget(pipe_budget, n_new_bo, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
                     if (rs != NM_EMIT_OK) return rs;
                     rs = attach_refs_for(idx);
@@ -2390,12 +2400,15 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     if (rs != NM_EMIT_OK) return rs;
                     rs = dst_writer.emit_reg32(GRAS_SU_DEPTH_PLANE_CNTL(A6XX, .z_mode = A6XX_LATE_Z));
                     if (rs != NM_EMIT_OK) return rs;
-                    rs = dst_writer.emit_reg32(RB_RENDER_CNTL(
-                        A6XX, .ccusinglecachelinesize = 2u, .fs_disable = false,
-                        .raster_mode = TYPE_TILED, .raster_direction = LR_TB,
-                        .flag_depth = dst_writer.is_a650() ? dst_writer.a650_rb_flag_depth() : false,
-                        .flag_mrts = dst_writer.is_a650() ? dst_writer.a650_rb_flag_mrts() : 0u));
-                    if (rs != NM_EMIT_OK) return rs;
+                    if (!(dst_writer.is_a650() && pstate.binning_only)) {
+                        const auto rb_s8 = RB_RENDER_CNTL(
+                            A6XX, .ccusinglecachelinesize = 2u, .fs_disable = false,
+                            .raster_mode = TYPE_TILED, .raster_direction = LR_TB,
+                            .flag_depth = dst_writer.is_a650() ? dst_writer.a650_rb_flag_depth() : false,
+                            .flag_mrts = dst_writer.is_a650() ? dst_writer.a650_rb_flag_mrts() : 0u);
+                        rs = dst_writer.emit_a650_rb_render_cntl(static_cast<uint32_t>(rb_s8.value), true);
+                        if (rs != NM_EMIT_OK) return rs;
+                    }
                     rs = dst_writer.emit_reg32((struct fd_reg_pair){.reg = 0xFFFFu, .value = 0u});
                     if (rs != NM_EMIT_OK) return rs;
                     rs = dst_writer.emit_reg32((struct fd_reg_pair){.reg = 0xFFFFu, .value = 0u});
@@ -3647,9 +3660,6 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
         g_pm4_last_ci = ci;
         g_pm4_last_op = cmd.opcode;
         g_pm4_last_tag = "cmd";
-        if (cmd.opcode != NM_CMD_BEGIN_PASS) {
-            a650_ccu_just_cleaned = false;
-        }
         if (gmem_ccu_active && cmd.opcode != NM_CMD_BEGIN_PASS) {
             st = ensure_sysmem_ccu_mode();
             if (st != NM_EMIT_OK) return st;
@@ -4372,10 +4382,33 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                 // v327: Keep 1-MRT LINEAR present passes in GMEM+VSC (v326 confirmed SYSMEM
                                 // regressed 3000x2120 uncompressed LINEAR present by +0.65-0.79 ms/f due to
                                 // 25.4 MiB working set overflowing the 3 MiB Color CCU + 8 MiB LLCC).
+                                // Adreno 650 (192 KiB Color CCU, 1.125 MiB GMEM, 3 MiB LLCC):
+                                // Large TILED/UBWC targets (>=512x512, 1-4 MiB = 5-21x A650's 192 KiB CCU)
+                                // thrash LPDDR5 in SYSMEM when cleared or overdrawn (e.g. 1K Texture Fillrate).
+                                // Keep vertex-light (<=64K verts) <=16-tile passes with fast BLIT_EVENT_STORE
+                                // in on-chip 1.125 MiB GMEM (+ HW-VSC when >=4 draws), while keeping VS-heavy
+                                // (>64K verts, e.g. 150K Triangles), small UI (<512x512), and 1440x3168
+                                // fullscreen WindowServer (21 tiles) in SYSMEM. Opt out: NM_A650_SMART_GMEM=0.
+                                static const bool sA650SmartGmem = []() {
+                                    const char *e = getenv("NM_A650_SMART_GMEM");
+                                    return !(e && e[0] == '0' && e[1] == '\0');
+                                }();
+                                const bool a650_gmem_smart =
+                                    (limits.chip_id == NM_ADRENO650_CHIP_ID) && sA650SmartGmem &&
+                                    has_tiled_or_ubwc && !has_stored_linear_color &&
+                                    !any_color_uses_cp_blit_store && !has_indirect_draw &&
+                                    (early_draw_count >= 1u && early_draw_count <= 2048u) &&
+                                    (facts.total_verts <= 65536ULL) &&
+                                    (plan.total_tiles >= 1u && plan.total_tiles <= 16u) &&
+                                    (early_rp_pixels >= 262144ULL) &&
+                                    ((any_clear && !any_load) ||
+                                     (early_draw_count >= 4u) ||
+                                     (facts.total_verts >= 24ULL));
                                 const bool keep_a750_vsc_transient =
                                     !a750_depth_only_shadow_sysmem &&
                                     (a750_gmem_clear_ubwc ||
                                      a740_gmem_clear_ubwc ||
+                                     a650_gmem_smart ||
                                      (!hw_vsc_disabled(limits.chip_id) &&
                                       vsc_gmem_tiled_1x_enabled() &&
                                       limits.vsc_bo_va != 0ULL &&
@@ -5362,7 +5395,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                     // If P1 enabled LRZ, explicitly disable LRZ at the seam since
                                     // fused P2 runs without per-draw LRZ tracking.
                                     if (s_st == NM_EMIT_OK && gmem_lrz_eligible) {
-                                        s_st = cand_seam_p2_w.emit_reg32(GRAS_LRZ_CNTL(A6XX, .enable = false));
+                                        s_st = cand_seam_p2_w.emit_a650_gras_lrz_cntl(GRAS_LRZ_CNTL(A6XX, .enable = false));
                                         if (s_st == NM_EMIT_OK) {
                                             s_st = cand_seam_p2_w.emit_reg32(A6XX_RB_LRZ_CNTL(.enable = false));
                                         }
@@ -5968,6 +6001,65 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                 ((gmem_active_tiles <= 4u && pass_draw_count <= 2048u) ||
                                  (pass_draw_count <= 8u));
                         }
+                        if (limits.chip_id == NM_ADRENO650_CHIP_ID &&
+                            !preferGmem1x &&
+                            (rp.sample_count ? rp.sample_count : 1u) == 1u &&
+                            !is_fb_fetch_pass && !pass_has_indirect_draw) {
+                            static const bool sA650SmartGmemPost = []() {
+                                const char *e = getenv("NM_A650_SMART_GMEM");
+                                return !(e && e[0] == '0' && e[1] == '\0');
+                            }();
+                            if (sA650SmartGmemPost) {
+                                bool p_has_tiled_or_ubwc = false;
+                                bool p_has_stored_linear_color = false;
+                                bool p_any_cp_blit_store = false;
+                                bool p_any_load = false;
+                                bool p_any_clear = false;
+                                for (uint32_t k = 0; k < rp.color_count; ++k) {
+                                    const auto &att = rp.colors[k];
+                                    if (att.pixel_format == NM_FMT_NONE) continue;
+                                    if (att.layout == NM_LAYOUT_TILED_6_3 || att.layout == NM_LAYOUT_UBWC_4) {
+                                        p_has_tiled_or_ubwc = true;
+                                    } else if (att.layout == NM_LAYOUT_LINEAR &&
+                                               att.store_action == NM_STORE_ACTION_STORE &&
+                                               att.va != 0ULL) {
+                                        p_has_stored_linear_color = true;
+                                    }
+                                    if (nm_a650_gmem_color_store_uses_cp_blit(
+                                            &att, rp.sample_count, rp.render_width, rp.render_height) != 0) {
+                                        p_any_cp_blit_store = true;
+                                    }
+                                    if (att.load_action == NM_LOAD_ACTION_LOAD) p_any_load = true;
+                                    if (att.load_action == NM_LOAD_ACTION_CLEAR) p_any_clear = true;
+                                }
+                                if (rp.has_depth_stencil) {
+                                    const auto &ds = rp.depth_stencil;
+                                    if (ds.layout == NM_LAYOUT_TILED_6_3 || ds.layout == NM_LAYOUT_UBWC_4) {
+                                        p_has_tiled_or_ubwc = true;
+                                    }
+                                    if (ds.load_action == NM_LOAD_ACTION_LOAD) p_any_load = true;
+                                    if (ds.load_action == NM_LOAD_ACTION_CLEAR) p_any_clear = true;
+                                    if (ds.flags & NM_ATT_FLAG_HAS_STENCIL_ACTIONS) {
+                                        const uint32_t sl = (ds.flags >> NM_ATT_FLAG_STENCIL_LOAD_SHIFT) & 0x3u;
+                                        if (sl == NM_LOAD_ACTION_LOAD) p_any_load = true;
+                                        if (sl == NM_LOAD_ACTION_CLEAR) p_any_clear = true;
+                                    }
+                                }
+                                const uint64_t p_rp_pixels =
+                                    static_cast<uint64_t>(rp.render_width) *
+                                    static_cast<uint64_t>(rp.render_height);
+                                post_a740_gmem_clear_ubwc =
+                                    p_has_tiled_or_ubwc && !p_has_stored_linear_color &&
+                                    !p_any_cp_blit_store &&
+                                    (pass_draw_count >= 1u && pass_draw_count <= 2048u) &&
+                                    (facts.total_verts <= 65536ULL) &&
+                                    (gmem_active_tiles >= 1u && gmem_active_tiles <= 16u) &&
+                                    (p_rp_pixels >= 262144ULL) &&
+                                    ((p_any_clear && !p_any_load) ||
+                                     (pass_draw_count >= 4u) ||
+                                     (facts.total_verts >= 24ULL));
+                            }
+                        }
                         bool all_persistent_tiled63_1x = false;
                         bool vsc_promoted_tiled63 = false;
                         if (!preferGmem1x &&
@@ -6210,7 +6302,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             ? ((static_cast<uint64_t>(binning_body_batch.words.size()) + 15ULL) & ~15ULL)
                             : 0ULL;
                         const uint64_t vsc_overhead_dw = use_hw_vsc
-                            ? (280ULL +
+                            ? (320ULL +
                                ((limits.chip_id != NM_ADRENO750_CHIP_ID)
                                     ? 18ULL * static_cast<uint64_t>(vsc_plan.used_pipes)
                                     : 0ULL) +
@@ -6318,7 +6410,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                         sst = sds_scratch.emit_disable_all_draw_states();
                                     }
                                     if (sst == NM_EMIT_OK && gmem_lrz_eligible) {
-                                        sst = sds_scratch.emit_reg32(GRAS_LRZ_CNTL(A6XX, .enable = false));
+                                        sst = sds_scratch.emit_a650_gras_lrz_cntl(GRAS_LRZ_CNTL(A6XX, .enable = false));
                                         if (sst == NM_EMIT_OK) {
                                             sst = sds_scratch.emit_reg32(A6XX_RB_LRZ_CNTL(.enable = false));
                                         }
@@ -6593,16 +6685,11 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             // Setting it globally on GMEM FB-fetch passes serializes overlapping triangles
                             // across every tile (+138 ms on WLE 6-MRT G-buffer, +12 ms on transparents).
                             const bool gmem_fb_order = raster_order_feedback;
-                            const bool a650_skip_clean =
-                                writer.is_a650() && a650_ccu_just_cleaned && !gmem_ccu_active &&
-                                !gmem_hoisted_wait_fence && writer.a650_ccu_mode() == 0 &&
-                                ((writer.dirty_domains() &
-                                  (IbWriter::NM_DIRTY_CCU_COLOR | IbWriter::NM_DIRTY_CCU_DEPTH |
-                                   IbWriter::NM_DIRTY_BLIT_CACHE)) == 0u);
-                            a650_ccu_just_cleaned = false;
+                            /* Exact Mesa tu_emit_cache_flush_ccu<A6XX>: SYSMEM->GMEM mode transition
+                             * must always clean + invalidate CCU before reprogramming RB_CCU_CNTL. */
                             st = writer.is_a650()
                                 ? emit_gmem_a650_pass_preamble(writer, rp, plan, gmem_fb_order, gmem_ccu_active,
-                                                               sep_stencil_ptr, a650_skip_clean)
+                                                               sep_stencil_ptr, false)
                                 : emit_gmem_pass_preamble(writer, rp, plan, gmem_fb_order, gmem_ccu_active,
                                                           sep_stencil_ptr, cb_pass);
                             if (st != NM_EMIT_OK) return st;
@@ -7345,7 +7432,6 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                                       static_cast<uint32_t>(cur_pass_oq.slots.size()));
                                 if (st != NM_EMIT_OK) return st;
                             }
-                            a650_ccu_just_cleaned = writer.is_a650() && !gmem_has_oq;
                             gmem_ccu_active = false;
                             (void)gmem_hoisted_signal_fence;
                             st = writer.end_pass(pass_id);
@@ -7524,7 +7610,6 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         }
                     }
                     if (need_msaa_gmem_clear_prepass) {
-                        a650_ccu_just_cleaned = false;
                         const NmRenderPassAttachmentDesc *pre_sep_ptr =
                             pre_plan.has_sep_stencil ? &pre_plan.sep_stencil : nullptr;
                         st = writer.ensure_a740_3d_static_init();
@@ -7592,7 +7677,6 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             }
                         }
                     }
-                    a650_ccu_just_cleaned = false;
                     st = emit_sysmem_render_pass_begin_mrt(writer, rp, resolve_colors, resolve_mask,
                                                            raster_order_feedback, sep_stencil_ptr,
                                                            sys_has_draws);

@@ -1443,7 +1443,8 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
                     .flag_depth = false,
                     .flag_mrts = fc_flag_mrts,
                 );
-                NmEmitStatus rfc = writer.emit_reg32(rb_render_fc);
+                NmEmitStatus rfc = writer.emit_a650_rb_render_cntl(
+                    static_cast<uint32_t>(rb_render_fc.value), false);
                 if (rfc != NM_EMIT_OK) return rfc;
             }
         }
@@ -1503,10 +1504,9 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
          * handled by FastSync barriers (emit_a740_barrier_ex). */
         const bool mode_changed = (writer.a650_ccu_mode() != 0) || !writer.ccu_cntl_emitted();
         if (mode_changed) {
-            const bool dirty_ccu =
-                (writer.dirty_domains() &
-                 (IbWriter::NM_DIRTY_CCU_COLOR | IbWriter::NM_DIRTY_CCU_DEPTH | IbWriter::NM_DIRTY_BLIT_CACHE)) != 0u;
-            st = emit_a650_ccu_transition(writer, false, !writer.ccu_cntl_emitted() || dirty_ccu);
+            /* Exact Mesa tu_emit_cache_flush_ccu<A6XX>: any CCU layout mode change must
+             * always clean + invalidate CCU before reprogramming RB_CCU_CNTL. */
+            st = emit_a650_ccu_transition(writer, false, true, false);
             if (st != NM_EMIT_OK) return st;
         }
     }
@@ -1884,9 +1884,11 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
         if (st != NM_EMIT_OK) return st;
     }
 
-    // Emit PKT4-only renderpass control registers via PKT4 (matching golden Turnip 100%).
+    // Emit RB_RENDER_CNTL via CP_REG_WRITE(TRACK_RENDER_CNTL) on A650 (Mesa tu6_emit_render_cntl<A6XX>).
+    st = writer.emit_a650_rb_render_cntl(static_cast<uint32_t>(rb_render.value), false);
+    if (st != NM_EMIT_OK) return st;
+    // Emit remaining PKT4-only renderpass control registers via PKT4 (matching golden Turnip 100%).
     const struct fd_reg_pair rp_pkt4[] = {
-        rb_render,
         gras_render_init,
         sp_render_init,
         gras_sc,
@@ -3170,12 +3172,17 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
             gras_cl,
             rb_z_plane,
             gras_z_plane,
-            rb_render_pso,
             gras_render_pso,
             sp_render_pso,
         };
         for (const auto &r : pipe_pkt4_dyn) {
             st = writer.emit_reg32(r);
+            if (st != NM_EMIT_OK) return st;
+        }
+        /* Exact Mesa tu6_emit_render_cntl<A6XX>: never overwrite binning FS_DISABLE=1 in
+         * BINNING_PASS; guard draw-time writes with CP_COND_REG_EXEC(GMEM|SYSMEM) + CP_REG_WRITE. */
+        if (!(writer.is_a650() && binning_only)) {
+            st = writer.emit_a650_rb_render_cntl(static_cast<uint32_t>(rb_render_pso.value), true);
             if (st != NM_EMIT_OK) return st;
         }
         if (!emit_immutable) {
@@ -4285,7 +4292,7 @@ NmEmitStatus emit_metal_default_dynamic_state(IbWriter &writer, uint32_t render_
     if (reset_mask == NM_DYN_RESET_ALL) {
         // Ensure LRZ starts explicitly disabled at every render pass begin (both GMEM and Sysmem)
         // since GRAS_LRZ_CNTL / RB_LRZ_CNTL are managed dynamically outside precompiled PSO SDS.
-        st = writer.emit_reg32(GRAS_LRZ_CNTL(A6XX, .enable = false));
+        st = writer.emit_a650_gras_lrz_cntl(GRAS_LRZ_CNTL(A6XX, .enable = false));
         if (st != NM_EMIT_OK) return st;
         st = writer.emit_reg32((struct fd_reg_pair){.reg = 0xFFFFu, .value = 0u});
         if (st != NM_EMIT_OK) return st;
@@ -4297,7 +4304,7 @@ NmEmitStatus emit_metal_default_dynamic_state(IbWriter &writer, uint32_t render_
 
 NmEmitStatus emit_sysmem_lrz_clear_event_only(IbWriter &writer) {
     if (writer.is_a650()) return NM_EMIT_OK;
-    NmEmitStatus st = writer.emit_reg32(GRAS_LRZ_CNTL(A6XX, .enable = true));
+    NmEmitStatus st = writer.emit_a650_gras_lrz_cntl(GRAS_LRZ_CNTL(A6XX, .enable = true));
     if (st != NM_EMIT_OK) return st;
     st = writer.emit_reg32((struct fd_reg_pair){.reg = 0xFFFFu, .value = 0u});
     if (st != NM_EMIT_OK) return st;
@@ -4395,7 +4402,7 @@ NmEmitStatus emit_sysmem_lrz_begin(IbWriter &writer, uint64_t lrz_scratch_va,
 
     if (!is_reuse) {
         if (!defer_lrz_clear_event) {
-            st = writer.emit_reg32(GRAS_LRZ_CNTL(A6XX, .enable = true));
+            st = writer.emit_a650_gras_lrz_cntl(GRAS_LRZ_CNTL(A6XX, .enable = true));
             if (st != NM_EMIT_OK) return st;
             st = writer.emit_reg32((struct fd_reg_pair){.reg = 0xFFFFu, .value = 0u});
             if (st != NM_EMIT_OK) return st;
@@ -4671,7 +4678,7 @@ NmEmitStatus emit_sysmem_lrz_update_for_draw(IbWriter &writer, NmSysmemLrzState 
     lrz.last_gras_lrz_cntl2 = cntl2_val;
     lrz.last_rb_lrz_cntl = rb_val;
 
-    NmEmitStatus st = writer.emit_reg32(GRAS_LRZ_CNTL(A6XX, .dword = cntl_val));
+    NmEmitStatus st = writer.emit_a650_gras_lrz_cntl(GRAS_LRZ_CNTL(A6XX, .dword = cntl_val));
     if (st != NM_EMIT_OK) return st;
     st = writer.emit_reg32((struct fd_reg_pair){.reg = 0xFFFFu, .value = 0u});
     if (st != NM_EMIT_OK) return st;
@@ -4689,7 +4696,7 @@ NmEmitStatus emit_sysmem_lrz_end(IbWriter &writer, NmSysmemLrzState &lrz) {
     if (flush_for_reuse) {
         // Exact Mesa tu_lrz_tiling_end (tu_lrz.cc:795-800): keep enable + fc_enable + disable_on_wrong_dir
         // set during LRZ_FLUSH_INVALIDATE so HW writes out fast-clear + direction metadata to DDR!
-        st = writer.emit_reg32(GRAS_LRZ_CNTL(A6XX, .enable = true));
+        st = writer.emit_a650_gras_lrz_cntl(GRAS_LRZ_CNTL(A6XX, .enable = true));
         if (st != NM_EMIT_OK) return st;
         st = writer.emit_reg32((struct fd_reg_pair){.reg = 0xFFFFu, .value = 0u});
         if (st != NM_EMIT_OK) return st;
@@ -4698,14 +4705,14 @@ NmEmitStatus emit_sysmem_lrz_end(IbWriter &writer, NmSysmemLrzState &lrz) {
         const uint32_t w_flush = static_cast<uint32_t>(ev_flush.value);
         st = writer.emit_pkt7(CP_EVENT_WRITE7, &w_flush, 1);
         if (st != NM_EMIT_OK) return st;
-        st = writer.emit_reg32(GRAS_LRZ_CNTL(A6XX, .enable = false));
+        st = writer.emit_a650_gras_lrz_cntl(GRAS_LRZ_CNTL(A6XX, .enable = false));
         if (st != NM_EMIT_OK) return st;
         st = writer.emit_reg32((struct fd_reg_pair){.reg = 0xFFFFu, .value = 0u});
         if (st != NM_EMIT_OK) return st;
         return writer.emit_reg32(A6XX_RB_LRZ_CNTL(.enable = false));
     }
     lrz.valid = false;
-    st = writer.emit_reg32(GRAS_LRZ_CNTL(A6XX, .enable = false));
+    st = writer.emit_a650_gras_lrz_cntl(GRAS_LRZ_CNTL(A6XX, .enable = false));
     if (st != NM_EMIT_OK) return st;
     st = writer.emit_reg32((struct fd_reg_pair){.reg = 0xFFFFu, .value = 0u});
     if (st != NM_EMIT_OK) return st;

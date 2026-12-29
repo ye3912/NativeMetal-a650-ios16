@@ -42234,8 +42234,8 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
          ((desc.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite |
                          MTLTextureUsagePixelFormatView)) == 0));
     NmA740Ubwc4Layout ubwc{};
-    static const BOOL sA650SharedSrUbwc = []() {
-        const char *e = getenv("NM_A650_SHARED_SR_UBWC");
+    static const BOOL sA650NoSharedSrUbwc = []() {
+        const char *e = getenv("NM_A650_NO_SHARED_SR_UBWC");
         return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
     }();
     const BOOL a650UbwcHazard =
@@ -42251,7 +42251,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
          (!isDepthStencil && sampleCount == 1 && desc.height >= 16 &&
           (isA750 || (uint64_t)desc.width * (uint64_t)desc.height >= 16384ULL) &&
           !isSmallCsOnlyColor &&
-          (isPrivOrMem || isSharedRtUbwc || (isSharedSrTiled && (!isA650 || sA650SharedSrUbwc)))));
+          (isPrivOrMem || isSharedRtUbwc || (isSharedSrTiled && (!isA650 || !sA650NoSharedSrUbwc)))));
     if (ubwcEligible &&
         nm_a740_compute_ubwc4_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
                                      (uint32_t)sampleCount, 1, (uint32_t)layers, &ubwc) == NM_EMIT_OK) {

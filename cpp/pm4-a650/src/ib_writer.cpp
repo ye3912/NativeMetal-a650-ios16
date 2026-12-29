@@ -1362,10 +1362,12 @@ NmEmitStatus IbWriter::emit_a750_pre_generic_clear_sync(bool color_cleared, bool
     // Mesa Turnip tu_clear_blit.cc:4467-4470, 5221-5234:
     // A750 generic clear (BLIT_EVENT_CLEAR in CLEAR_MODE_SYSMEM) bypasses CCU, so any dirty
     // or stale lines in the cleared CCU partition(s) must be cleaned + invalidated beforehand.
-    const bool need_clean_c = color_cleared && ((dirty_domains_ & NM_DIRTY_CCU_COLOR) != 0u);
-    const bool need_clean_d = ds_cleared && ((dirty_domains_ & NM_DIRTY_CCU_DEPTH) != 0u);
-    const bool need_inv_c = color_cleared && (!barrier_color_ccu_invalidated_ || need_clean_c);
-    const bool need_inv_d = ds_cleared && (!barrier_depth_ccu_invalidated_ || need_clean_d);
+    const bool base_clean_c = color_cleared && ((dirty_domains_ & NM_DIRTY_CCU_COLOR) != 0u);
+    const bool base_clean_d = ds_cleared && ((dirty_domains_ & NM_DIRTY_CCU_DEPTH) != 0u);
+    const bool need_inv_c = color_cleared && (!barrier_color_ccu_invalidated_ || base_clean_c);
+    const bool need_inv_d = ds_cleared && (!barrier_depth_ccu_invalidated_ || base_clean_d);
+    const bool need_clean_c = base_clean_c || (is_a650() && need_inv_c);
+    const bool need_clean_d = base_clean_d || (is_a650() && need_inv_d);
     if (!need_clean_c && !need_clean_d && !need_inv_c && !need_inv_d && barrier_wfi_done_) {
         return NM_EMIT_OK;
     }
@@ -1784,7 +1786,7 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
     if (log_fast_sync_enabled()) {
         record_fs_hist(src_stages, dst_stages, resource_hints, dirty_domains_, want_ccu_clean, want_uche_clean, false);
     }
-    const bool did_clean = want_ccu_clean || want_uche_clean;
+    const bool base_did_clean = want_ccu_clean || want_uche_clean;
     // Mesa tu_cmd_buffer.cc:5925: CCU_INVALIDATE ONLY when destination writes/reads via CCU
     // after a non-CCU producer or cross-CCU partition switch, NEVER when FRAGMENT samples RTs!
     // Mesa tu_cmd_buffer.cc:6097,6225 & freedreno_gpu_event.h:113: CP_EXEC_CS_INDIRECT reads
@@ -1792,9 +1794,20 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
     // + WFI only — NEVER CACHE_INVALIDATE7 or CCU_INVALIDATE (keeps 2 MiB L2 UCHE hot!).
     const bool indirect_read_only =
         fast_sync && !sDisableIndirectCleanOnly && is_indirect_read;
-    const bool want_ccu_inv_color = ccu_inv_color_needed && (did_clean || !barrier_ccu_invalidated_);
-    const bool want_ccu_inv_depth = ccu_inv_depth_needed && (did_clean || !barrier_ccu_invalidated_);
+    const bool want_ccu_inv_color = ccu_inv_color_needed && (base_did_clean || !barrier_ccu_invalidated_);
+    const bool want_ccu_inv_depth = ccu_inv_depth_needed && (base_did_clean || !barrier_ccu_invalidated_);
     const bool want_ccu_inv = !indirect_read_only && (want_ccu_inv_color || want_ccu_inv_depth);
+    // Exact Mesa tu6_emit_flushes (tu_cmd_buffer.cc:366-380): on A650, invalidating a CCU
+    // partition that still holds unwritten data does not work, so always pair CLEAN before
+    // INVALIDATE for color and depth independently of dirty tracking.
+    const bool emit_ccu_clean_color =
+        want_ccu_clean_color ||
+        (is_a650() && !indirect_read_only && (want_ccu_inv_color || (!fast_sync && want_ccu_inv)));
+    const bool emit_ccu_clean_depth =
+        want_ccu_clean_depth ||
+        (is_a650() && !indirect_read_only && (want_ccu_inv_depth || (!fast_sync && want_ccu_inv)));
+    const bool emit_any_ccu_clean = want_ccu_clean || emit_ccu_clean_color || emit_ccu_clean_depth;
+    const bool did_clean = emit_any_ccu_clean || want_uche_clean;
     const bool want_uche_inv =
         !indirect_read_only &&
         (uche_inv_needed || (is_a750() && want_uche_clean)) &&
@@ -1822,12 +1835,12 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
     };
 
     bool emitted_resolve_clean = false;
-    if (want_ccu_clean) {
-        if (want_ccu_clean_color) {
+    if (emit_any_ccu_clean) {
+        if (emit_ccu_clean_color) {
             NmEmitStatus st = emit_ev(CCU_CLEAN_COLOR);
             if (st != NM_EMIT_OK) return st;
         }
-        if (want_ccu_clean_depth) {
+        if (emit_ccu_clean_depth) {
             NmEmitStatus st = emit_ev(CCU_CLEAN_DEPTH);
             if (st != NM_EMIT_OK) return st;
         }
@@ -2382,6 +2395,14 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
         (batch_.segments.size() == 1u);
     NmEmitStatus st = NM_EMIT_OK;
     if (!fast_prologue) {
+        if (is_a650() && !present_only_) {
+            // Exact Mesa tu6_emit_flushes<A6XX>: on Adreno 650, never emit
+            // CCU_INVALIDATE_COLOR/DEPTH without flushing dirty CCU partitions first.
+            st = emit_ev7(CCU_CLEAN_COLOR);
+            if (st != NM_EMIT_OK) return st;
+            st = emit_ev7(CCU_CLEAN_DEPTH);
+            if (st != NM_EMIT_OK) return st;
+        }
         st = emit_ev7(CCU_INVALIDATE_COLOR);
         if (st != NM_EMIT_OK) return st;
         st = emit_ev7(CCU_INVALIDATE_DEPTH);
@@ -2398,6 +2419,10 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
     if (!fast_prologue) {
         st = emit_ev7(CACHE_INVALIDATE7);
         if (st != NM_EMIT_OK) return st;
+        if (is_a650() && !present_only_) {
+            st = emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
+            if (st != NM_EMIT_OK) return st;
+        }
         if (!coalesce_prologue_wfi) {
             st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
             if (st != NM_EMIT_OK) return st;
