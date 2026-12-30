@@ -1,6 +1,8 @@
+diff --git a/src/freedreno/ir3/ir3_compiler_nir.c b/src/freedreno/ir3/ir3_compiler_nir.c
+index a06d6f8..a03822c 100644
 --- a/src/freedreno/ir3/ir3_compiler_nir.c
 +++ b/src/freedreno/ir3/ir3_compiler_nir.c
-@@ -562,6 +562,83 @@
+@@ -562,6 +562,83 @@ is_unique_use(nir_src *src)
     return true;
  }
  
@@ -84,7 +86,7 @@
  static void
  emit_alu(struct ir3_context *ctx, nir_alu_instr *alu)
  {
-@@ -577,7 +654,7 @@
+@@ -577,7 +654,7 @@ emit_alu(struct ir3_context *ctx, nir_alu_instr *alu)
     assert(dst_sz == 1 || ir3_supports_vectorized_nir_op(alu->op));
  
     bool use_shared = !alu->def.divergent &&
@@ -93,7 +95,7 @@
        /* it probably isn't worth emulating these with scalar-only ops */
        alu->op != nir_op_udot_4x8_uadd &&
        alu->op != nir_op_udot_4x8_uadd_sat &&
-@@ -1181,7 +1258,7 @@
+@@ -1181,7 +1258,7 @@ emit_intrinsic_load_ubo_ldc(struct ir3_context *ctx, nir_intrinsic_instr *intr,
     assert(nir_intrinsic_base(intr) == 0);
  
     unsigned ncomp = intr->num_components;
@@ -102,7 +104,7 @@
     struct ir3_instruction *offset =
        ir3_get_src_shared(ctx, &intr->src[1], use_shared)[0];
     struct ir3_instruction *idx =
-@@ -1216,7 +1293,7 @@
+@@ -1216,7 +1293,7 @@ emit_intrinsic_copy_ubo_to_uniform(struct ir3_context *ctx,
  
     struct ir3_instruction *addr1 = ir3_create_addr1(&ctx->build, base);
  
@@ -111,7 +113,7 @@
     struct ir3_instruction *offset =
        ir3_get_src_shared(ctx, &intr->src[1], use_shared)[0];
     struct ir3_instruction *idx =
-@@ -2712,7 +2789,7 @@
+@@ -2712,7 +2789,7 @@ emit_intrinsic_convert_alu_types(struct ir3_context *ctx,
     struct ir3_builder *b = &ctx->build;
     unsigned dest_components = nir_intrinsic_dest_components(conv);
     bool use_shared = !conv->def.divergent &&
@@ -120,7 +122,7 @@
     struct ir3_instruction *const *input_src =
        ir3_get_src_shared(ctx, &conv->src[0], use_shared);
  
-@@ -2838,7 +2915,7 @@
+@@ -2838,7 +2915,7 @@ emit_intrinsic(struct ir3_context *ctx, nir_intrinsic_instr *intr)
           }
           create_rpt = true;
        } else {
@@ -129,7 +131,7 @@
              ir3_get_src_maybe_shared(ctx, &intr->src[0]) :
              ir3_get_src(ctx, &intr->src[0]);
           for (int i = 0; i < dest_components; i++) {
-@@ -2850,7 +2927,7 @@
+@@ -2850,7 +2927,7 @@ emit_intrinsic(struct ir3_context *ctx, nir_intrinsic_instr *intr)
               * registers, manually make it shared. Optimizations can undo this if
               * the user can't use shared regs.
               */
@@ -138,7 +140,7 @@
                 dst[i]->dsts[0]->flags |= IR3_REG_SHARED;
           }
        }
-@@ -3452,7 +3529,7 @@
+@@ -3452,7 +3529,7 @@ emit_intrinsic(struct ir3_context *ctx, nir_intrinsic_instr *intr)
  
        struct ir3_instruction *src =
           ir3_create_collect(b, ir3_get_src_shared(ctx, &intr->src[0],
@@ -147,7 +149,7 @@
                              components);
        ir3_store_const(ctx->so, b, src, dst);
        break;
-@@ -4291,7 +4368,7 @@
+@@ -4291,7 +4368,7 @@ emit_phi(struct ir3_context *ctx, nir_phi_instr *nphi)
        phi->phi.nphi = nphi;
        phi->phi.comp = i;
  
@@ -156,7 +158,7 @@
           phi->dsts[0]->flags |= IR3_REG_SHARED;
  
        dst[i] = phi;
-@@ -4792,6 +4869,13 @@
+@@ -4792,6 +4869,13 @@ emit_if(struct ir3_context *ctx, nir_if *nif)
         * be ok.
         */
        ir3_SHPS(&ctx->build);
@@ -170,9 +172,11 @@
     } else {
        emit_conditional_branch(ctx, nif);
     }
+diff --git a/src/freedreno/ir3/ir3_context.h b/src/freedreno/ir3/ir3_context.h
+index 82a63e8..4faccff 100644
 --- a/src/freedreno/ir3/ir3_context.h
 +++ b/src/freedreno/ir3/ir3_context.h
-@@ -52,6 +52,7 @@
+@@ -52,6 +52,7 @@ struct ir3_context {
     struct ir3_block *in_block; /* block created for shader inputs */
  
     nir_function_impl *impl;
@@ -180,9 +184,11 @@
  
     /* For fragment shaders, varyings are not actual shader inputs,
      * instead the hw passes a ij coord which is used with
+diff --git a/src/freedreno/ir3/ir3_nir.c b/src/freedreno/ir3/ir3_nir.c
+index c7430bd..70c22b9 100644
 --- a/src/freedreno/ir3/ir3_nir.c
 +++ b/src/freedreno/ir3/ir3_nir.c
-@@ -286,6 +286,185 @@
+@@ -286,6 +286,185 @@ ir3_lower_bit_size(const nir_instr *instr, UNUSED void *data)
        this_progress;                                                           \
     })
  
@@ -368,7 +374,7 @@
  bool
  ir3_optimize_loop(struct ir3_compiler *compiler,
                    struct ir3_optimize_options *options, nir_shader *s)
-@@ -391,6 +570,7 @@
+@@ -391,6 +570,7 @@ ir3_optimize_loop(struct ir3_compiler *compiler,
           OPT(s, nir_opt_dce);
        }
        progress |= OPT(s, nir_opt_if, nir_opt_if_optimize_phi_true_false);
@@ -376,9 +382,11 @@
        progress |= OPT(s, nir_opt_loop_unroll);
        progress |= OPT(s, nir_opt_remove_phis);
        progress |= OPT(s, nir_opt_undef);
+diff --git a/src/freedreno/ir3/ir3_nir.h b/src/freedreno/ir3/ir3_nir.h
+index 95817d5..9da19ab 100644
 --- a/src/freedreno/ir3/ir3_nir.h
 +++ b/src/freedreno/ir3/ir3_nir.h
-@@ -215,6 +215,8 @@
+@@ -215,6 +215,8 @@ nir_io_offset ir3_nir_get_global_offset(nir_builder *b,
                                          struct ir3_compiler *compiler,
                                          nir_def *offset, unsigned offset_shift);
  
@@ -387,9 +395,11 @@
  ENDC;
  
  #endif /* IR3_NIR_H_ */
+diff --git a/src/freedreno/ir3/ir3_postsched.c b/src/freedreno/ir3/ir3_postsched.c
+index a817dea..2e418e5 100644
 --- a/src/freedreno/ir3/ir3_postsched.c
 +++ b/src/freedreno/ir3/ir3_postsched.c
-@@ -51,6 +51,7 @@
+@@ -51,6 +51,7 @@ struct ir3_postsched_ctx {
     struct dag *dag;
  
     struct list_head unscheduled_list; /* unscheduled instructions */
@@ -397,15 +407,7 @@
  };
  
  struct ir3_postsched_node {
-@@ -65,6 +66,7 @@
-    unsigned delay;
- 
-    bool has_sy_src, has_ss_src;
-+   bool feeds_long;
- 
-    unsigned max_delay;
- };
-@@ -126,20 +128,29 @@
+@@ -126,20 +127,29 @@ schedule(struct ir3_postsched_ctx *ctx, struct ir3_instruction *instr)
     if (is_meta(instr) && (instr->opc != OPC_META_TEX_PREFETCH))
        return;
  
@@ -439,7 +441,7 @@
     }
  }
  
-@@ -270,11 +281,14 @@
+@@ -270,6 +280,8 @@ choose_instr(struct ir3_postsched_ctx *ctx)
     /* Next prioritize expensive instructions: */
     foreach_sched_node (n, &ctx->dag->heads) {
        unsigned d = node_delay_soft(ctx, n);
@@ -448,14 +450,7 @@
  
        if (d > 0)
           continue;
- 
--      if (!(is_ss_producer(n->instr) || is_sy_producer(n->instr)))
-+      if (!(is_ss_producer(n->instr) || is_sy_producer(n->instr) ||
-+            writes_addr1(n->instr)))
-          continue;
- 
-       if (!chosen || (chosen->max_delay < n->max_delay))
-@@ -292,25 +306,75 @@
+@@ -292,25 +304,71 @@ choose_instr(struct ir3_postsched_ctx *ctx)
      * while we wait). We also allow a small amount of nops, to prefer now-nops
      * over future-nops up to a point, as that gives better results.
      */
@@ -505,19 +500,15 @@
 +      bool n_can_group = ir3_supports_rpt(ctx->v->compiler, n->instr->opc) || n->instr->opc == OPC_STC;
 +      bool c_can_group = ir3_supports_rpt(ctx->v->compiler, chosen->instr->opc) || chosen->instr->opc == OPC_STC;
 +      if (rpt_cont && !chosen_rpt_cont && n_can_group &&
-+          (!chosen->feeds_long || n->max_delay >= chosen->max_delay) &&
 +          n->max_delay + 2u >= chosen->max_delay) {
 +         better = true;
 +      } else if (chosen_rpt_cont && !rpt_cont && c_can_group &&
-+                 (!n->feeds_long || chosen->max_delay >= n->max_delay) &&
 +                 chosen->max_delay + 2u >= n->max_delay) {
 +         better = false;
 +      } else if (chosen->max_delay < n->max_delay) {
 +         better = true;
 +      } else if (chosen->max_delay == n->max_delay) {
 +         if (rpt_cont && !chosen_rpt_cont) {
-+            better = true;
-+         } else if (!rpt_cont && !chosen_rpt_cont && n->feeds_long && !chosen->feeds_long) {
 +            better = true;
 +         } else if (!rpt_cont && !chosen_rpt_cont &&
 +                    n->instr->opc == OPC_STC && chosen->instr->opc == OPC_STC &&
@@ -532,7 +523,7 @@
        }
     }
  
-@@ -319,11 +383,16 @@
+@@ -319,11 +377,16 @@ choose_instr(struct ir3_postsched_ctx *ctx)
        return chosen->instr;
     }
  
@@ -552,7 +543,7 @@
     }
  
     if (chosen) {
-@@ -512,16 +581,57 @@
+@@ -512,16 +575,57 @@ calculate_deps(struct ir3_postsched_deps_state *state,
  }
  
  static void
@@ -617,15 +608,7 @@
     }
  }
  
-@@ -562,6 +672,7 @@
-       struct ir3_postsched_node *child =
-          (struct ir3_postsched_node *)edge->child;
-       unsigned delay = edge->data;
-+      if (delay >= 6u) n->feeds_long = true;
-       unsigned sy_delay = 0;
-       unsigned ss_delay = 0;
- 
-@@ -581,16 +692,81 @@
+@@ -581,16 +685,81 @@ sched_dag_max_delay_cb(struct dag_node *node, void *state)
     n->max_delay = MAX2(n->max_delay, max_delay);
  }
  
@@ -709,7 +692,7 @@
  
     /*
      * To avoid expensive texture fetches, etc, from being moved ahead
-@@ -624,15 +800,38 @@
+@@ -624,15 +793,38 @@ sched_dag_init(struct ir3_postsched_ctx *ctx)
           if (src->flags & IR3_INSTR_UNUSED)
              continue;
  
@@ -752,7 +735,7 @@
        if (is_input(instr)) {
           util_dynarray_append(&inputs, instr);
        } else if (is_kill_or_demote(instr)) {
-@@ -727,7 +926,8 @@
+@@ -727,7 +919,8 @@ sched_block(struct ir3_postsched_ctx *ctx, struct ir3_block *block)
        }
     }
  
@@ -762,9 +745,11 @@
  
     /* First schedule all meta:input instructions, followed by
      * tex-prefetch.  We want all of the instructions that load
+diff --git a/src/freedreno/ir3/ir3_ra.c b/src/freedreno/ir3/ir3_ra.c
+index aea9217..5df71f9 100644
 --- a/src/freedreno/ir3/ir3_ra.c
 +++ b/src/freedreno/ir3/ir3_ra.c
-@@ -359,6 +359,9 @@
+@@ -359,6 +359,9 @@ struct ra_ctx {
     struct ra_block_state *blocks;
  
     bool merged_regs;
@@ -774,7 +759,7 @@
  };
  
  #define foreach_interval(interval, file)                                       \
-@@ -1319,6 +1322,21 @@
+@@ -1319,6 +1322,21 @@ ra_update_affinity(unsigned file_size, struct ir3_register *reg,
  /* Try to find free space for a register without shuffling anything. This uses
   * a round-robin algorithm to reduce false dependencies.
   */
@@ -796,7 +781,7 @@
  static physreg_t
  find_best_gap(struct ra_ctx *ctx, struct ra_file *file,
                struct ir3_register *dst, unsigned file_size, unsigned size,
-@@ -1336,30 +1354,38 @@
+@@ -1336,30 +1354,38 @@ find_best_gap(struct ra_ctx *ctx, struct ra_file *file,
     unsigned start = align(file->start, alignment);
     if (start + size > file_size)
        start = 0;
@@ -854,7 +839,7 @@
  
     return (physreg_t)~0;
  }
-@@ -1379,6 +1405,7 @@
+@@ -1379,6 +1405,7 @@ try_allocate_src(struct ra_ctx *ctx, struct ra_file *file,
           physreg_t src_physreg = ra_interval_get_physreg(src_interval);
           if (src_physreg % reg_elem_size(reg) == 0 &&
               src_physreg + size <= file_size &&
@@ -862,7 +847,7 @@
               get_reg_specified(ctx, file, reg, src_physreg, false))
              return src_physreg;
        }
-@@ -1786,6 +1813,27 @@
+@@ -1786,6 +1813,27 @@ handle_normal_instr(struct ra_ctx *ctx, struct ir3_instruction *instr)
        assign_src(ctx, instr, src);
     }
  
@@ -890,7 +875,7 @@
     /* Now finally insert the destination into the map. */
     ra_foreach_dst (dst, instr) {
        insert_dst(ctx, dst);
-@@ -2384,6 +2432,9 @@
+@@ -2384,6 +2432,9 @@ handle_block(struct ra_ctx *ctx, struct ir3_block *block)
        ctx->full.start = 0;
        ctx->half.start = 0;
        ctx->shared.start = 0;
@@ -900,9 +885,11 @@
  
        /* However, make sure the file start accounts for defs that are
         * live-through the preamble (inputs and tex prefetches). If not, this
+diff --git a/src/freedreno/ir3/ir3_rpt.c b/src/freedreno/ir3/ir3_rpt.c
+index 2e3eb07..04b4e19 100644
 --- a/src/freedreno/ir3/ir3_rpt.c
 +++ b/src/freedreno/ir3/ir3_rpt.c
-@@ -316,6 +316,332 @@
+@@ -316,6 +316,332 @@ merge_instr(struct ir3_instruction *instr)
  /* Merge compatible instructions in a repetition group into one or more rpt
   * instructions.
   */
@@ -1235,7 +1222,7 @@
  bool
  ir3_merge_rpt(struct ir3 *ir, struct ir3_shader_variant *v)
  {
-@@ -334,5 +660,7 @@
+@@ -334,5 +660,7 @@ ir3_merge_rpt(struct ir3 *ir, struct ir3_shader_variant *v)
        }
     }
  
@@ -1243,6 +1230,8 @@
 +   progress |= coalesce_adj_stc(ir);
     return progress;
  }
+diff --git a/src/freedreno/ir3/ir3_sched.c b/src/freedreno/ir3/ir3_sched.c
+index 1fb88bf..d7aa739 100644
 --- a/src/freedreno/ir3/ir3_sched.c
 +++ b/src/freedreno/ir3/ir3_sched.c
 @@ -12,6 +12,14 @@
@@ -1260,7 +1249,7 @@
  #if MESA_DEBUG
  #define SCHED_DEBUG (ir3_shader_debug & IR3_DBG_SCHEDMSGS)
  #else
-@@ -632,7 +640,8 @@
+@@ -632,7 +640,8 @@ should_defer(struct ir3_sched_ctx *ctx, struct ir3_instruction *instr)
      * and prevents unacceptably large increases in register pressure from too
      * many outstanding texture instructions.
      */
