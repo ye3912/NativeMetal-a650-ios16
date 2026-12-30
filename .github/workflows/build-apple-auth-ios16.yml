@@ -1,0 +1,35 @@
+name: Build iOS 16 AppleAuthStore + AppSync + launchd cache (arm64 4K)
+
+on:
+  push:
+    branches: [ apple-auth-ios16 ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ macos-15, macos-15-intel, macos-26 ]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check toolchain
+        run: |
+          sw_vers
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          cmake --version
+          ninja --version || brew install ninja
+
+      - name: Build, test, and 4K-sign all iOS 16 AppleAuthStore + AppSync + launchd artifacts
+        run: python3 build_ios16_bundle.py
+
+      - name: Upload apple-auth-ios16-r510 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: apple-auth-ios16-r510-${{ matrix.os }}
+          path: out/
+          retention-days: 14
