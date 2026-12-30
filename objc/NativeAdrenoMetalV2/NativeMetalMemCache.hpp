@@ -47,6 +47,36 @@ struct ChipKey32Hash {
     }
 };
 
+struct ShaderBinKey {
+    std::array<uint8_t, 32> ir3_sha256{};
+    uint64_t code_bytes = 0ULL;
+    uint64_t imm_bytes = 0ULL;
+    uint64_t imm_hash_lo = 0ULL;
+    uint64_t imm_hash_hi = 0ULL;
+    uint64_t epoch = 0ULL;
+    bool operator==(const ShaderBinKey &o) const noexcept {
+        return epoch == o.epoch &&
+               code_bytes == o.code_bytes &&
+               imm_bytes == o.imm_bytes &&
+               imm_hash_lo == o.imm_hash_lo &&
+               imm_hash_hi == o.imm_hash_hi &&
+               ir3_sha256 == o.ir3_sha256;
+    }
+};
+
+struct ShaderBinKeyHash {
+    size_t operator()(const ShaderBinKey &k) const noexcept {
+        uint64_t h0 = 0, h1 = 0;
+        std::memcpy(&h0, k.ir3_sha256.data(), 8);
+        std::memcpy(&h1, k.ir3_sha256.data() + 8, 8);
+        uint64_t h = h0 ^ (h1 * 0x9e3779b97f4a7c15ULL);
+        h ^= k.code_bytes * 0xbf58476d1ce4e5b9ULL;
+        h ^= (k.imm_bytes ^ k.imm_hash_lo) * 0x94d049bb133111ebULL;
+        h ^= (k.imm_hash_hi ^ k.epoch) * 0x517cc1b727220a95ULL;
+        return static_cast<size_t>(h ^ (h >> 32u));
+    }
+};
+
 template <typename Key, typename Value, typename Hash>
 class ByteLru {
 public:
