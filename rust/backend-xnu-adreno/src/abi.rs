@@ -47,6 +47,7 @@ pub mod method {
     pub const SUBMIT_MANIFEST: u32 = 19;
     pub const GET_SURFACE_GEN: u32 = 20;
     pub const SUBMIT_MANIFEST_FLEX: u32 = 21;
+    pub const DOORBELL: u32 = 22;
 }
 
 pub mod params_flags {
@@ -69,6 +70,8 @@ pub mod params_flags {
     /// `NativeAdreno` IOKit `QUERY` so sandboxed iOS clients do not rely on custom `hw.*` sysctls.
     pub const DPU_UBWC_MODE_SHIFT: u32 = 10;
     pub const DPU_UBWC_MODE_MASK: u32 = 3;
+    /// Bit 12: Per-client 64 KiB lock-free SPSC shared-memory GPU submit ring (`RI`) + Method 22 Doorbell.
+    pub const SUBMIT_RING: u32 = 1 << 12;
 }
 
 pub mod manifest_flags {
@@ -86,6 +89,14 @@ pub mod access_flags {
     pub const PAGE_COUNT_MASK: u32 = 0x3FFF_FFFF;
     pub const READ: u32 = 1 << 30;
     pub const WRITE: u32 = 1 << 31;
+}
+
+pub mod submit_ring {
+    pub const MEMORY_TYPE: u32 = 0x5249; // 'RI'
+    pub const MAGIC: u32 = 0x5352_494E; // 'NRIS'
+    pub const VERSION: u32 = 1;
+    pub const SLOTS: usize = 480;
+    pub const MAX_IBS: usize = 4;
 }
 
 pub mod status_page {
@@ -339,7 +350,49 @@ const _: () = {
     assert!(size_of::<NativeAdrenoAbiSurfaceGenQuery>() == 8);
     assert!(size_of::<NativeAdrenoAbiSurfaceGenReply>() == 8);
     assert!(size_of::<NativeAdrenoSharedStatus>() == 64);
+    assert!(size_of::<NativeAdrenoSubmitRingHdr>() == 4096);
+    assert!(size_of::<NativeAdrenoSubmitSlot>() == 128);
+    assert!(size_of::<NativeAdrenoSubmitRing>() == 65536);
 };
+
+/// 4096-byte cacheline-separated SPSC submit ring header (`prod_idx` at +0x40, `cons_idx` at +0x80).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NativeAdrenoSubmitRingHdr {
+    pub magic: u32,
+    pub version: u32,
+    pub capacity: u32,
+    pub slot_bytes: u32,
+    pub reserved0: [u32; 12],
+    pub prod_idx: u32,
+    pub prod_pad: [u32; 15],
+    pub cons_idx: u32,
+    pub last_status: u32,
+    pub last_fence: u64,
+    pub total_submitted: u64,
+    pub total_doorbells: u64,
+    pub cons_pad: [u32; 8],
+    pub hdr_pad: [u8; 4096 - 0xC0],
+}
+
+/// 128-byte (2 ARM64 cacheline) GPU submit slot for 1..4 IBs.
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NativeAdrenoSubmitSlot {
+    pub seq: u32,
+    pub buffer_count: u32,
+    pub queue: u64,
+    pub wait_fence: u64,
+    pub wait_timeout_ns: u64,
+    pub buffers: [NativeAdrenoAbiSubmitBuffer; submit_ring::MAX_IBS],
+}
+
+/// Exact 64 KiB per-client SPSC shared-memory GPU submit ring.
+#[repr(C)]
+pub struct NativeAdrenoSubmitRing {
+    pub hdr: NativeAdrenoSubmitRingHdr,
+    pub slots: [NativeAdrenoSubmitSlot; submit_ring::SLOTS],
+}
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

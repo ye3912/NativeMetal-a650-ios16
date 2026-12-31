@@ -2583,6 +2583,83 @@ impl CommandPlan {
         Ok(())
     }
 
+    /// r513 De-FFI fast-path: record a contiguous batch of non-indexed draws (with optional
+    /// per-draw VS or FS direct UBO offset updates) in one lock acquisition.
+    pub fn draw_primitives_multi<I>(&mut self, count_hint: usize, items: I) -> Result<(), PlanError>
+    where
+        I: IntoIterator<Item = (PrimitiveType, u32, u32, u32, u32)>,
+    {
+        self.draw_primitives_multi_inner(count_hint, items, None)
+    }
+
+    /// Record each changed direct VS (stage=0) or FS (stage=1) UBO offset immediately before
+    /// its non-indexed draw. Validates the entire run before mutating the plan.
+    pub fn draw_primitives_multi_with_ubo<I>(
+        &mut self,
+        items: I,
+        stage: u32,
+        buffer: NmResourceToken,
+        slot: u32,
+        length: u64,
+        offsets: &[u64],
+    ) -> Result<(), PlanError>
+    where
+        I: ExactSizeIterator<Item = (PrimitiveType, u32, u32, u32, u32)>,
+    {
+        if items.len() != offsets.len()
+            || offsets.is_empty()
+            || stage > 1
+            || slot >= 14
+            || buffer.id == 0
+            || offsets.iter().any(|&off| off >= length || (off & 15) != 0)
+        {
+            return Err(EmitStatus::InvalidArgument.into());
+        }
+        self.draw_primitives_multi_inner(items.len(), items, Some((stage, buffer, slot, length, offsets)))
+    }
+
+    fn draw_primitives_multi_inner<I>(
+        &mut self,
+        count_hint: usize,
+        items: I,
+        uniform: Option<(u32, NmResourceToken, u32, u64, &[u64])>,
+    ) -> Result<(), PlanError>
+    where
+        I: IntoIterator<Item = (PrimitiveType, u32, u32, u32, u32)>,
+    {
+        if self.active_pass_id == 0 {
+            return Err(PlanError::PassNotOpen);
+        }
+        if let Some((_, token, _, _, offsets)) = uniform {
+            self.ops.reserve(offsets.len() * 2);
+            self.explicit_leases.insert_no_tx(token, ACCESS_READ);
+        } else {
+            self.ops.reserve(count_hint);
+        }
+        for (n, (prim_type, vertex_start, vertex_count, instance_count, base_instance)) in
+            items.into_iter().enumerate()
+        {
+            if let Some((stage, buffer, ubo_idx, length, offsets)) = uniform {
+                let offset = offsets[n];
+                self.ops.push(PlannedOp::SetShaderUbo {
+                    stage,
+                    ubo_idx,
+                    buffer,
+                    offset,
+                    size_bytes: (length - offset).min(524_272),
+                });
+            }
+            self.ops.push(PlannedOp::DrawPrimitives {
+                prim_type,
+                vertex_start,
+                vertex_count,
+                instance_count,
+                base_instance,
+            });
+        }
+        Ok(())
+    }
+
     /// R14-2 fast-path: record a contiguous batch of pure indexed draws in one lock acquisition
     /// with deduplicated index-buffer lease insertion and zero transactional undo overhead.
     pub fn draw_indexed_primitives_multi<I>(&mut self, count_hint: usize, items: I) -> Result<(), PlanError>
@@ -13134,5 +13211,39 @@ mod occlusion_query_tests {
             .iter()
             .any(|c| c.opcode == CommandOpcode::BlitClearTexture as u16));
         assert_eq!(f3.ubwc_flags_initialized, vec![t_odd.id]);
+    }
+    #[test]
+    fn test_r513_draw_primitives_multi_and_ubo() {
+        let mut plan = CommandPlan::new(1, BackendKind::XnuAdreno, 0, 0);
+        let rt = NmResourceToken { id: 10, generation: 1, kind: 1, flags: 0 };
+        let ubo = NmResourceToken { id: 11, generation: 1, kind: 0, flags: 0 };
+        let rp = crate::RenderPassDescriptor {
+            color_attachments: vec![crate::RenderPassAttachment {
+                texture: rt,
+                resolve_texture: None,
+                load_action: native_metal_schema::LoadAction::Clear,
+                store_action: native_metal_schema::StoreAction::Store,
+                clear_value: [0u32; 4],
+            }],
+            depth_stencil_attachment: None,
+            render_width: 64,
+            render_height: 64,
+            sample_count: 1,
+            render_mode: native_metal_schema::RenderMode::Sysmem,
+            stencil_clear_value: 0,
+            stencil_flags: 0,
+        };
+        plan.begin_render_pass_with_desc(rp, false).unwrap();
+        let items = [
+            (PrimitiveType::TriangleList, 0u32, 6u32, 1u32, 0u32),
+            (PrimitiveType::TriangleList, 6u32, 6u32, 2u32, 1u32),
+        ];
+        plan.draw_primitives_multi(items.len(), items.iter().copied()).unwrap();
+        let offs = [0u64, 256u64];
+        plan.draw_primitives_multi_with_ubo(items.iter().copied(), 0, ubo, 0, 1024, &offs).unwrap();
+        plan.draw_primitives_multi_with_ubo(items.iter().copied(), 1, ubo, 1, 1024, &offs).unwrap();
+        assert!(plan.draw_primitives_multi_with_ubo(items.iter().copied(), 2, ubo, 0, 1024, &offs).is_err());
+        assert!(plan.draw_primitives_multi_with_ubo(items.iter().copied(), 0, ubo, 0, 1024, &[0, 8]).is_err());
+        plan.end_render_pass().unwrap();
     }
 }

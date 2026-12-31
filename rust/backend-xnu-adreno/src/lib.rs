@@ -24,7 +24,7 @@ use native_metal_schema::{
 
 use crate::abi::{
     access_flags, as_bytes, as_bytes_mut, manifest_flags, map_flag, map_perm, method, params_flags,
-    status_page, NativeAdrenoAbiBoAlloc, NativeAdrenoAbiBoAllocReply, NativeAdrenoAbiBoCpuMap,
+    status_page, submit_ring, NativeAdrenoAbiBoAlloc, NativeAdrenoAbiBoAllocReply, NativeAdrenoAbiBoCpuMap,
     NativeAdrenoAbiBoCpuMapReply, NativeAdrenoAbiBoCpuUnmap, NativeAdrenoAbiBoFree,
     NativeAdrenoAbiBoImport, NativeAdrenoAbiBoMap, NativeAdrenoAbiBoMapReply,
     NativeAdrenoAbiDeviceInfo, NativeAdrenoAbiMetadata, NativeAdrenoAbiParams,
@@ -33,7 +33,8 @@ use crate::abi::{
     NativeAdrenoAbiSubmitAccess, NativeAdrenoAbiSubmitAccessLegacy, NativeAdrenoAbiSubmitBuffer,
     NativeAdrenoAbiSubmitManifest, NativeAdrenoAbiSubmitManifestFlexHdr, NativeAdrenoAbiSubmitReply,
     NativeAdrenoAbiSubmitScoped,
-    NativeAdrenoAbiTimestamp, NativeAdrenoAbiWaitFence, NativeAdrenoSharedStatus, NgpMode,
+    NativeAdrenoAbiTimestamp, NativeAdrenoAbiWaitFence, NativeAdrenoSharedStatus,
+    NativeAdrenoSubmitRing, NativeAdrenoSubmitSlot, NgpMode,
     NATIVE_ADRENO_ABI_MAX_BUFFERS, NATIVE_ADRENO_ABI_MAX_MANIFEST_ACCESSES,
     NATIVE_ADRENO_ABI_MAX_MANIFEST_FLEX_ACCESSES, NATIVE_ADRENO_ABI_MAX_MANIFEST_FLEX_BUFFERS,
     NATIVE_ADRENO_ABI_MAX_MANIFEST_FLEX_ENTRIES, NATIVE_ADRENO_ABI_MAX_MANIFEST_FLEX_WIRE_BYTES,
@@ -147,6 +148,129 @@ struct SharedStatusPagePtr(*const NativeAdrenoSharedStatus);
 // SAFETY: Points to a read-only kernel-mapped shared status page (or stable heap mock in tests),
 // accessed exclusively via atomic seqlock loads until unmapped in Drop.
 unsafe impl Send for SharedStatusPagePtr {}
+
+struct SubmitRingState {
+    ptr: *mut NativeAdrenoSubmitRing,
+    prod_idx: u32,
+    cons_cached: u32,
+    disabled: bool,
+}
+
+// SAFETY: `ptr` points to a kernel-mapped 64 KiB `NativeAdrenoSubmitRing` (or boxed test ring),
+// strictly guarded by `SubmitRingHandle::state` mutex until `detach()` clears `ptr` prior to unmap.
+unsafe impl Send for SubmitRingState {}
+
+enum SubmitRingAttempt {
+    Submitted(Result<NativeAdrenoAbiSubmitReply, XnuAdrenoError>),
+    Fallback,
+    DisableRing,
+}
+
+/// Shared per-device handle to the 64 KiB lock-free SPSC GPU submit ring.
+/// Safe to clone into `PreparedKernelSubmit` for unlocked tunnel doorbell submission:
+/// `detach()` atomically nulls the mapping pointer under the internal mutex before unmap.
+pub(crate) struct SubmitRingHandle {
+    state: std::sync::Mutex<SubmitRingState>,
+}
+
+impl SubmitRingHandle {
+    fn new(ptr: *mut NativeAdrenoSubmitRing) -> Self {
+        let (prod_idx, cons_cached) = unsafe {
+            let p = core::sync::atomic::AtomicU32::from_ptr(&mut (*ptr).hdr.prod_idx)
+                .load(core::sync::atomic::Ordering::Acquire);
+            let c = core::sync::atomic::AtomicU32::from_ptr(&mut (*ptr).hdr.cons_idx)
+                .load(core::sync::atomic::Ordering::Acquire);
+            (p, c)
+        };
+        Self {
+            state: std::sync::Mutex::new(SubmitRingState {
+                ptr,
+                prod_idx,
+                cons_cached,
+                disabled: false,
+            }),
+        }
+    }
+
+    fn detach(&self) -> *mut NativeAdrenoSubmitRing {
+        let Ok(mut st) = self.state.lock() else {
+            return core::ptr::null_mut();
+        };
+        let p = st.ptr;
+        st.ptr = core::ptr::null_mut();
+        st.disabled = true;
+        p
+    }
+
+    fn try_submit<F>(&self, sub: &NativeAdrenoAbiSubmit, mut doorbell: F) -> SubmitRingAttempt
+    where
+        F: FnMut(&mut NativeAdrenoAbiSubmitReply) -> Result<usize, XnuAdrenoError>,
+    {
+        let n_ib = sub.buffer_count as usize;
+        if n_ib == 0 || n_ib > submit_ring::MAX_IBS {
+            return SubmitRingAttempt::Fallback;
+        }
+        let Ok(mut st) = self.state.lock() else {
+            return SubmitRingAttempt::Fallback;
+        };
+        if st.disabled || st.ptr.is_null() {
+            return SubmitRingAttempt::Fallback;
+        }
+        let ptr = st.ptr;
+        if st.prod_idx.wrapping_sub(st.cons_cached) as usize >= submit_ring::SLOTS {
+            st.cons_cached = unsafe {
+                core::sync::atomic::AtomicU32::from_ptr(&mut (*ptr).hdr.cons_idx)
+                    .load(core::sync::atomic::Ordering::Acquire)
+            };
+            if st.prod_idx.wrapping_sub(st.cons_cached) as usize >= submit_ring::SLOTS {
+                return SubmitRingAttempt::Fallback;
+            }
+        }
+        let slot_idx = (st.prod_idx as usize) % submit_ring::SLOTS;
+        let next_prod = st.prod_idx.wrapping_add(1);
+        let mut slot = NativeAdrenoSubmitSlot {
+            seq: next_prod,
+            buffer_count: sub.buffer_count,
+            queue: sub.queue,
+            wait_fence: sub.wait_fence,
+            wait_timeout_ns: sub.wait_timeout_ns,
+            buffers: [NativeAdrenoAbiSubmitBuffer::default(); submit_ring::MAX_IBS],
+        };
+        slot.buffers[..n_ib].copy_from_slice(&sub.buffers[..n_ib]);
+        unsafe {
+            core::ptr::write_volatile(&mut (*ptr).slots[slot_idx], slot);
+            core::sync::atomic::AtomicU32::from_ptr(&mut (*ptr).hdr.prod_idx)
+                .store(next_prod, core::sync::atomic::Ordering::Release);
+        }
+        st.prod_idx = next_prod;
+        let mut rep = NativeAdrenoAbiSubmitReply::default();
+        const K_IORETURN_UNSUPPORTED: i32 = 0xe000_02c7u32 as i32;
+        match doorbell(&mut rep) {
+            Ok(_) => {
+                st.cons_cached = unsafe {
+                    core::sync::atomic::AtomicU32::from_ptr(&mut (*ptr).hdr.cons_idx)
+                        .load(core::sync::atomic::Ordering::Acquire)
+                };
+                SubmitRingAttempt::Submitted(Ok(rep))
+            }
+            Err(XnuAdrenoError::UnsupportedMethod(method::DOORBELL))
+            | Err(XnuAdrenoError::IoKitError {
+                method: method::DOORBELL,
+                status: K_IORETURN_UNSUPPORTED,
+            }) => {
+                st.disabled = true;
+                SubmitRingAttempt::DisableRing
+            }
+            Err(e) => {
+                st.cons_cached = unsafe {
+                    core::sync::atomic::AtomicU32::from_ptr(&mut (*ptr).hdr.cons_idx)
+                        .load(core::sync::atomic::Ordering::Acquire)
+                };
+                SubmitRingAttempt::Submitted(Err(e))
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum XnuAdrenoError {
@@ -546,6 +670,9 @@ pub struct XnuAdrenoBackend<T: XnuAdrenoTransport> {
     manifest_seq: u64,
     scoped_submit_supported: bool,
     status_page: Option<SharedStatusPagePtr>,
+    submit_ring: Option<std::sync::Arc<SubmitRingHandle>>,
+    pub submit_ring_hits: u64,
+    pub submit_ring_fallbacks: u64,
     cached_fault_epoch: u32,
     cached_suspends: u32,
     cached_recovery_epoch: u32,
@@ -655,6 +782,12 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                 _ => (0, 0, 0, false),
             };
         let manifest_submit_supported = (params.flags & params_flags::SUBMIT_MANIFEST) != 0;
+        let submit_ring_env_off = std::env::var("NM_V2_DISABLE_SUBMIT_RING").as_deref() == Ok("1");
+        let submit_ring = if !submit_ring_env_off && (params.flags & params_flags::SUBMIT_RING) != 0 {
+            transport.map_submit_ring().map(|p| std::sync::Arc::new(SubmitRingHandle::new(p)))
+        } else {
+            None
+        };
         let pm4_ring_enabled = std::env::var("NM_V2_DISABLE_PM4_RING").as_deref() != Ok("1");
         #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test)))]
         let (is_ws_process, pm4_ring_initial_bytes, max_pooled_ib_bytes) = {
@@ -713,6 +846,9 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             manifest_seq: 0,
             scoped_submit_supported: true,
             status_page,
+            submit_ring,
+            submit_ring_hits: 0,
+            submit_ring_fallbacks: 0,
             cached_fault_epoch,
             cached_suspends,
             cached_recovery_epoch,
@@ -724,6 +860,10 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
 
     pub fn status_page_active(&self) -> bool {
         self.status_page.is_some() && self.status_epoch_valid
+    }
+
+    pub fn submit_ring_active(&self) -> bool {
+        self.submit_ring.is_some()
     }
 
     /// R16-1: Clean only the cache lines covering `[byte_offset, byte_offset + byte_len)`
@@ -3568,6 +3708,31 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                 }
                 res
             }
+        } else if let Some(ref sring) = self.submit_ring.clone() {
+            match sring.try_submit(&sub, |r| {
+                self.transport.call_tunnel(method::DOORBELL, &[], as_bytes_mut(r))
+            }) {
+                SubmitRingAttempt::Submitted(Ok(r)) => {
+                    rep = r;
+                    self.submit_ring_hits += 1;
+                    Ok(core::mem::size_of::<NativeAdrenoAbiSubmitReply>())
+                }
+                SubmitRingAttempt::Submitted(Err(e)) => Err(e),
+                SubmitRingAttempt::DisableRing => {
+                    if let Some(h) = self.submit_ring.take() {
+                        let p = h.detach();
+                        if !p.is_null() {
+                            self.transport.unmap_submit_ring(p);
+                        }
+                    }
+                    self.submit_ring_fallbacks += 1;
+                    self.transport.call_tunnel(method::SUBMIT, as_bytes(&sub), as_bytes_mut(&mut rep))
+                }
+                SubmitRingAttempt::Fallback => {
+                    self.submit_ring_fallbacks += 1;
+                    self.transport.call_tunnel(method::SUBMIT, as_bytes(&sub), as_bytes_mut(&mut rep))
+                }
+            }
         } else if let Some(ref entries) = scoped_entries {
             let mut sub_scoped = NativeAdrenoAbiSubmitScoped {
                 buffer_count: sub.buffer_count,
@@ -4230,6 +4395,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             scoped_entries,
             ring_commit,
             uploaded,
+            submit_ring: self.submit_ring.clone(),
         })
     }
 
@@ -4255,6 +4421,19 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         }
         if outcome.manifest_used {
             self.manifest_submit_count += 1;
+        }
+        if outcome.submit_ring_used {
+            self.submit_ring_hits += 1;
+        } else if outcome.submit_ring_fallback {
+            self.submit_ring_fallbacks += 1;
+        }
+        if outcome.disable_submit_ring {
+            if let Some(h) = self.submit_ring.take() {
+                let p = h.detach();
+                if !p.is_null() {
+                    self.transport.unmap_submit_ring(p);
+                }
+            }
         }
         let rep = match outcome.res {
             Ok(r) => r,
@@ -4862,6 +5041,7 @@ pub struct PreparedKernelSubmit {
     scoped_entries: Option<Vec<(u64, u64)>>,
     ring_commit: Option<(usize, usize, usize)>,
     uploaded: Vec<(u64, Option<u32>, Option<*mut u8>, u64, u64)>,
+    submit_ring: Option<std::sync::Arc<SubmitRingHandle>>,
 }
 
 /// Result of Step 2 (`execute_prepared_submit_tunnel_raw`) returned to `finish_prepared_submit`.
@@ -4872,6 +5052,9 @@ pub struct RawSubmitOutcome {
     pub disable_scoped: bool,
     pub manifest_flex_used: bool,
     pub manifest_used: bool,
+    pub submit_ring_used: bool,
+    pub submit_ring_fallback: bool,
+    pub disable_submit_ring: bool,
 }
 
 /// Step 2 of unlocked kernel submit (macOS Tunnel mode): executes `SUBMIT_MANIFEST_FLEX` /
@@ -4892,6 +5075,9 @@ pub fn execute_prepared_submit_tunnel_raw(
         disable_scoped: false,
         manifest_flex_used: false,
         manifest_used: false,
+        submit_ring_used: false,
+        submit_ring_fallback: false,
+        disable_submit_ring: false,
     };
 
     if prep.use_manifest && prep.manifest_flex_active {
@@ -5069,6 +5255,33 @@ pub fn execute_prepared_submit_tunnel_raw(
         return out;
     }
 
+    if !prep.use_manifest {
+        if let Some(ref sring) = prep.submit_ring {
+            match sring.try_submit(&prep.sub, |r| {
+                transport::iokit::call_tunnel_raw(
+                    connect,
+                    selector,
+                    method::DOORBELL,
+                    &[],
+                    as_bytes_mut(r),
+                )
+            }) {
+                SubmitRingAttempt::Submitted(res) => {
+                    out.submit_ring_used = res.is_ok();
+                    out.res = res;
+                    return out;
+                }
+                SubmitRingAttempt::DisableRing => {
+                    out.disable_submit_ring = true;
+                    out.submit_ring_fallback = true;
+                }
+                SubmitRingAttempt::Fallback => {
+                    out.submit_ring_fallback = true;
+                }
+            }
+        }
+    }
+
     if let Some(ref entries) = prep.scoped_entries {
         let mut sub_scoped = NativeAdrenoAbiSubmitScoped {
             buffer_count: prep.sub.buffer_count,
@@ -5229,6 +5442,12 @@ impl<T: XnuAdrenoTransport> Drop for XnuAdrenoBackend<T> {
                 self.queue_id = 0;
             } else {
                 queue_closed_ok = false;
+            }
+        }
+        if let Some(sr) = self.submit_ring.take() {
+            let p = sr.detach();
+            if !p.is_null() {
+                self.transport.unmap_submit_ring(p);
             }
         }
         if !queue_closed_ok && self.pending_ib_count() > 0 {
@@ -7658,5 +7877,130 @@ mod tests {
         let va_64k_4k = alloc3.alloc(ALIGN_64K, PAGE).unwrap();
         assert_eq!(va_64k_4k, PAGE);
     }
-}
+    #[test]
+    fn test_submit_ring_spsc_wraparound_gt4_and_detach() {
+        use core::sync::atomic::{AtomicU32, Ordering};
+        struct RingMockXnuTransport {
+            inner: MockXnuTransport,
+            ring: Box<NativeAdrenoSubmitRing>,
+            doorbells: u64,
+            legacy_submits: u64,
+            next_fence: u64,
+            stall_consumer: bool,
+        }
+        impl RingMockXnuTransport {
+            fn new() -> Self {
+                let mut inner = MockXnuTransport::default();
+                inner.params_flags |= params_flags::SUBMIT_RING;
+                let mut ring: Box<NativeAdrenoSubmitRing> = unsafe {
+                    let layout = std::alloc::Layout::new::<NativeAdrenoSubmitRing>();
+                    let p = std::alloc::alloc_zeroed(layout) as *mut NativeAdrenoSubmitRing;
+                    assert!(!p.is_null());
+                    Box::from_raw(p)
+                };
+                ring.hdr.magic = submit_ring::MAGIC;
+                ring.hdr.version = submit_ring::VERSION;
+                ring.hdr.capacity = submit_ring::SLOTS as u32;
+                ring.hdr.slot_bytes = core::mem::size_of::<NativeAdrenoSubmitSlot>() as u32;
+                Self {
+                    inner,
+                    ring,
+                    doorbells: 0,
+                    legacy_submits: 0,
+                    next_fence: 100,
+                    stall_consumer: false,
+                }
+            }
+        }
+        impl XnuAdrenoTransport for RingMockXnuTransport {
+            fn call_tunnel(
+                &mut self,
+                abi_method: u32,
+                input: &[u8],
+                output: &mut [u8],
+            ) -> Result<usize, XnuAdrenoError> {
+                if abi_method == method::DOORBELL {
+                    assert!(input.is_empty());
+                    self.doorbells += 1;
+                    let prod = unsafe {
+                        AtomicU32::from_ptr(&mut self.ring.hdr.prod_idx).load(Ordering::Acquire)
+                    };
+                    let mut cons = self.ring.hdr.cons_idx;
+                    let mut last_f = self.ring.hdr.last_fence;
+                    while cons != prod {
+                        let sl = self.ring.slots[(cons as usize) % submit_ring::SLOTS];
+                        assert!(sl.buffer_count >= 1 && sl.buffer_count <= 4);
+                        assert!(sl.buffers[0].bytes > 0);
+                        self.next_fence += 1;
+                        last_f = self.next_fence;
+                        cons = cons.wrapping_add(1);
+                    }
+                    self.ring.hdr.last_fence = last_f;
+                    if !self.stall_consumer {
+                        unsafe {
+                            AtomicU32::from_ptr(&mut self.ring.hdr.cons_idx)
+                                .store(cons, Ordering::Release);
+                        }
+                    }
+                    let rep = NativeAdrenoAbiSubmitReply { fence: last_f };
+                    output.copy_from_slice(as_bytes(&rep));
+                    return Ok(output.len());
+                }
+                if abi_method == method::SUBMIT {
+                    self.legacy_submits += 1;
+                }
+                self.inner.call_tunnel(abi_method, input, output)
+            }
+            fn map_cpu_view(&mut self, token: u32) -> Result<(*mut u8, usize), XnuAdrenoError> {
+                self.inner.map_cpu_view(token)
+            }
+            fn unmap_cpu_view(&mut self, token: u32, addr: *mut u8) -> Result<(), XnuAdrenoError> {
+                self.inner.unmap_cpu_view(token, addr)
+            }
+            fn map_submit_ring(&mut self) -> Option<*mut NativeAdrenoSubmitRing> {
+                Some(&mut *self.ring as *mut NativeAdrenoSubmitRing)
+            }
+            fn unmap_submit_ring(&mut self, _ptr: *mut NativeAdrenoSubmitRing) {}
+        }
 
+        let mut backend = XnuAdrenoBackend::new(RingMockXnuTransport::new(), 1).unwrap();
+        assert!(backend.submit_ring_active());
+        let ib = [0x7000_0001u32, 0x0000_0000u32];
+        // 1. 1000 sequential submits -> >2 full 480-slot wraparounds!
+        let mut prev_f = 0u64;
+        for _ in 0..1000 {
+            let f = backend.submit_ibs(&[&ib[..]], None, 0).unwrap();
+            assert!(f.value > prev_f);
+            prev_f = f.value;
+        }
+        assert_eq!(backend.submit_ring_hits, 1000);
+        assert_eq!(backend.submit_ring_fallbacks, 0);
+        assert_eq!(backend.transport.doorbells, 1000);
+        assert_eq!(backend.transport.legacy_submits, 0);
+        assert_eq!(backend.transport.ring.hdr.prod_idx, 1000);
+        assert_eq!(backend.transport.ring.hdr.cons_idx, 1000);
+
+        // 2. 5-IB submit exceeds MAX_IBS=4 -> cleanly falls back to legacy method::SUBMIT!
+        let five: [&[u32]; 5] = [&ib, &ib, &ib, &ib, &ib];
+        let _ = backend.submit_ibs(&five, None, 0).unwrap();
+        assert_eq!(backend.submit_ring_hits, 1000);
+        assert_eq!(backend.submit_ring_fallbacks, 1);
+        assert_eq!(backend.transport.legacy_submits, 1);
+
+        // 3. Subsequent 2-IB submit resumes on SPSC ring cleanly!
+        let two: [&[u32]; 2] = [&ib, &ib];
+        let _ = backend.submit_ibs(&two, None, 0).unwrap();
+        assert_eq!(backend.submit_ring_hits, 1001);
+        assert_eq!(backend.transport.doorbells, 1001);
+
+        // 4. Detach safety: detached handle returns Fallback without touching memory!
+        let h = backend.submit_ring.clone().unwrap();
+        let detached = h.detach();
+        assert!(!detached.is_null());
+        let dummy_sub = NativeAdrenoAbiSubmit {
+            buffer_count: 1,
+            ..NativeAdrenoAbiSubmit::default()
+        };
+        assert!(matches!(h.try_submit(&dummy_sub, |_| unreachable!()), SubmitRingAttempt::Fallback));
+    }
+}

@@ -21,7 +21,7 @@ use crate::abi::{
     NativeAdrenoAbiSubmitManifest, NativeAdrenoAbiSubmitManifestFlexHdr, NativeAdrenoAbiSubmitReply,
     NativeAdrenoAbiSurfaceGenQuery,
     NativeAdrenoAbiSurfaceGenReply, NativeAdrenoAbiTimestamp, NativeAdrenoAbiWaitFence,
-    NativeAdrenoSharedStatus, NgpMode, NATIVE_ADRENO_ABI_MAX_MANIFEST_ACCESSES,
+    NativeAdrenoSharedStatus, NativeAdrenoSubmitRing, NgpMode, NATIVE_ADRENO_ABI_MAX_MANIFEST_ACCESSES,
     NATIVE_ADRENO_ABI_MAX_MANIFEST_FLEX_ACCESSES, NATIVE_ADRENO_ABI_MAX_MANIFEST_FLEX_BUFFERS,
     NATIVE_ADRENO_ABI_MAX_MANIFEST_FLEX_ENTRIES, NATIVE_ADRENO_ABI_MAX_MANIFEST_FLEX_WIRE_BYTES,
     NATIVE_ADRENO_ABI_MAX_MANIFEST_LEGACY_ACCESSES, NATIVE_ADRENO_ABI_VERSION,
@@ -79,6 +79,14 @@ pub trait XnuAdrenoTransport: Send {
 
     /// Unmaps a previously mapped shared status page.
     fn unmap_status_page(&mut self, _ptr: *const NativeAdrenoSharedStatus) {}
+
+    /// Maps the 64 KiB RW shared-memory SPSC submit ring (`NativeAdrenoSubmitRingType = 'RI'`).
+    fn map_submit_ring(&mut self) -> Option<*mut NativeAdrenoSubmitRing> {
+        None
+    }
+
+    /// Unmaps a previously mapped 64 KiB submit ring.
+    fn unmap_submit_ring(&mut self, _ptr: *mut NativeAdrenoSubmitRing) {}
 }
 
 // ============================================================================
@@ -657,6 +665,73 @@ pub mod iokit {
                     let _ = IOConnectUnmapMemory64(
                         self.connect,
                         status_page::MEMORY_TYPE,
+                        mach_task_self(),
+                        ptr as MachVmAddress,
+                    );
+                }
+            }
+        }
+
+        fn map_submit_ring(&mut self) -> Option<*mut NativeAdrenoSubmitRing> {
+            let mut addr: MachVmAddress = 0;
+            let mut size: MachVmSize = 0;
+            let kr = unsafe {
+                IOConnectMapMemory64(
+                    self.connect,
+                    crate::abi::submit_ring::MEMORY_TYPE,
+                    mach_task_self(),
+                    &mut addr,
+                    &mut size,
+                    K_IO_MAP_ANYWHERE,
+                )
+            };
+            if kr != KERN_SUCCESS || addr == 0 {
+                return None;
+            }
+            if (size as usize) < core::mem::size_of::<NativeAdrenoSubmitRing>() {
+                unsafe {
+                    let _ = IOConnectUnmapMemory64(
+                        self.connect,
+                        crate::abi::submit_ring::MEMORY_TYPE,
+                        mach_task_self(),
+                        addr,
+                    );
+                }
+                return None;
+            }
+            let ptr = addr as *mut NativeAdrenoSubmitRing;
+            let (magic, version, cap, sbytes) = unsafe {
+                (
+                    core::ptr::read_volatile(&(*ptr).hdr.magic),
+                    core::ptr::read_volatile(&(*ptr).hdr.version),
+                    core::ptr::read_volatile(&(*ptr).hdr.capacity),
+                    core::ptr::read_volatile(&(*ptr).hdr.slot_bytes),
+                )
+            };
+            if magic != crate::abi::submit_ring::MAGIC
+                || version != crate::abi::submit_ring::VERSION
+                || cap as usize != crate::abi::submit_ring::SLOTS
+                || sbytes as usize != core::mem::size_of::<crate::abi::NativeAdrenoSubmitSlot>()
+            {
+                unsafe {
+                    let _ = IOConnectUnmapMemory64(
+                        self.connect,
+                        crate::abi::submit_ring::MEMORY_TYPE,
+                        mach_task_self(),
+                        addr,
+                    );
+                }
+                return None;
+            }
+            Some(ptr)
+        }
+
+        fn unmap_submit_ring(&mut self, ptr: *mut NativeAdrenoSubmitRing) {
+            if !ptr.is_null() && self.connect != 0 {
+                unsafe {
+                    let _ = IOConnectUnmapMemory64(
+                        self.connect,
+                        crate::abi::submit_ring::MEMORY_TYPE,
                         mach_task_self(),
                         ptr as MachVmAddress,
                     );

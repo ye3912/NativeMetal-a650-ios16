@@ -1097,6 +1097,25 @@ int32_t nm_v2_batch_commit_compute_bundle(
     NmV2CommandBatch *batch,
     const NmV2ComputeBundle *bundle);
 
+typedef struct NmV2DrawDirectItem {
+    uint32_t primitive_type;
+    uint32_t vertex_start;
+    uint32_t vertex_count;
+    uint32_t instance_count;
+    uint32_t base_instance;
+} NmV2DrawDirectItem;
+
+int32_t nm_v2_batch_draw_direct_multi(
+    NmV2CommandBatch *batch,
+    const NmV2DrawDirectItem *items,
+    uint32_t count);
+int32_t nm_v2_batch_draw_direct_multi_ubo(
+    NmV2CommandBatch *batch,
+    const NmV2DrawDirectItem *items,
+    uint32_t count,
+    const NmV2ShaderUboBinding *uniform_buffer,
+    const uint64_t *offsets);
+
 typedef struct NmV2DrawIndexedItem {
     uint32_t primitive_type;
     uint32_t index_count;

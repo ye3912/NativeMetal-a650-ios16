@@ -53,7 +53,7 @@ jobs:
         with:
           path: |
             ${{ runner.temp }}/mesa-build
-          key: mesa-85fda3b36405-ios16-arm64-${{ runner.os }}-v9-ir3a650-r512
+          key: mesa-85fda3b36405-ios16-arm64-${{ runner.os }}-v10-ir3a650-r513
 
       - name: Fetch pinned Mesa 85fda3b36405
         run: |

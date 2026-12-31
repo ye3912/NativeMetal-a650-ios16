@@ -9693,6 +9693,82 @@ pub unsafe extern "C" fn nm_v2_batch_commit_compute_bundle(
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+pub struct NmV2DrawDirectItem {
+    pub primitive_type: u32,
+    pub vertex_start: u32,
+    pub vertex_count: u32,
+    pub instance_count: u32,
+    pub base_instance: u32,
+}
+
+/// r513 De-FFI: Commit N consecutive non-indexed draws in a single FFI crossing + lock.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nm_v2_batch_draw_direct_multi(
+    batch: *mut NmV2CommandBatch,
+    items: *const NmV2DrawDirectItem,
+    count: u32,
+) -> i32 {
+    unsafe { nm_v2_batch_draw_direct_multi_ubo(batch, items, count, core::ptr::null(), core::ptr::null()) }
+}
+
+/// r513 De-FFI: Commit N consecutive non-indexed draws with per-draw VS or FS UBO offsets.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nm_v2_batch_draw_direct_multi_ubo(
+    batch: *mut NmV2CommandBatch,
+    items: *const NmV2DrawDirectItem,
+    count: u32,
+    uniform: *const NmV2ShaderUboBinding,
+    offsets: *const u64,
+) -> i32 {
+    guard_ffi(|| {
+        if batch.is_null() {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        if count == 0 {
+            return NM_V2_OK;
+        }
+        if items.is_null() || uniform.is_null() != offsets.is_null() {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let slice = unsafe { core::slice::from_raw_parts(items, count as usize) };
+        for it in slice {
+            if map_prim_type(it.primitive_type).is_none() {
+                return NM_V2_ERR_UNSUPPORTED;
+            }
+        }
+        let b = unsafe { &*batch };
+        let Ok(mut p) = b.plan.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        let iter = slice.iter().map(|it| {
+            (
+                map_prim_type(it.primitive_type).unwrap(),
+                it.vertex_start,
+                it.vertex_count,
+                it.instance_count,
+                it.base_instance,
+            )
+        });
+        let recorded = if uniform.is_null() {
+            p.draw_primitives_multi(slice.len(), iter)
+        } else {
+            let u = unsafe { &*uniform };
+            if u.stage > 1 || u.patch_id != 0 || u.offset != 0 {
+                return NM_V2_ERR_INVALID_ARG;
+            }
+            let offs = unsafe { core::slice::from_raw_parts(offsets, count as usize) };
+            let token = token_from_raw(u.buf_id, u.buf_gen, u.buf_kind, u.buf_flags);
+            p.draw_primitives_multi_with_ubo(iter, u.stage, token, u.ubo_idx, u.size_bytes, offs)
+        };
+        match recorded {
+            Ok(()) => NM_V2_OK,
+            Err(_) => NM_V2_ERR_PLAN,
+        }
+    })
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 pub struct NmV2DrawIndexedItem {
     pub primitive_type: u32,
     pub index_count: u32,
