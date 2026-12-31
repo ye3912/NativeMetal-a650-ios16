@@ -44,7 +44,12 @@ dependencies = [
  "backend-xnu-adreno",
  "metal-plan",
  "native-metal-schema",
+ "nm-shader-store",
 ]
+
+[[package]]
+name = "nm-shader-store"
+version = "0.1.0"
 
 [[package]]
 name = "runner-tablet"

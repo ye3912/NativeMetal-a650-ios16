@@ -109,6 +109,7 @@ def build_mesa_ios16(mesa_src: Path, mesa_build: Path, sdk: str) -> None:
     flags = [
         "-target", "arm64-apple-ios16.0",
         "-miphoneos-version-min=16.0",
+        "-march=armv8.2-a+crc+crypto+fp16",
         "-isysroot", sdk,
         "-fstack-protector-strong",
     ]
@@ -258,6 +259,8 @@ def main() -> int:
     cargo_env["IPHONEOS_DEPLOYMENT_TARGET"] = "16.0"
     cargo_env["CC_aarch64_apple_ios"] = clang
     cargo_env["CXX_aarch64_apple_ios"] = clangxx
+    existing_rf = cargo_env.get("RUSTFLAGS", "")
+    cargo_env["RUSTFLAGS"] = (existing_rf + " -C target-feature=+v8.2a,+lse,+crc").strip()
     run(
         [
             cargo_env.get("CARGO", "cargo"),
@@ -283,13 +286,15 @@ def main() -> int:
     common_flags = [
         "-target", "arm64-apple-ios16.0",
         "-miphoneos-version-min=16.0",
+        "-march=armv8.2-a+crc+crypto+fp16",
         "-isysroot", sdk,
-        "-O2", "-g",
+        "-O3", "-g",
         "-fstack-protector-strong",
         "-DNDEBUG",
     ]
+    lto_flags = ["-flto=thin"]
     pm4_cxx = [
-        clangxx, *common_flags, "-std=c++20",
+        clangxx, *common_flags, *lto_flags, "-std=c++20",
         "-Wall", "-Wextra",
         "-Wno-missing-field-initializers", "-Wno-unused-variable",
         "-Wno-unused-but-set-variable", "-Wno-unused-parameter",
@@ -298,7 +303,7 @@ def main() -> int:
         f"-I{pm4_dir / 'third_party/mesa-registers/generated'}",
     ]
     air_cxx = [
-        clangxx, *common_flags, "-std=c++20",
+        clangxx, *common_flags, *lto_flags, "-std=c++20",
         "-Wall", "-Wextra", "-Wno-unused-parameter",
         "-DNM_AIR_HAS_MESA=1",
         "-DUTIL_ARCH_LITTLE_ENDIAN=1", "-DUTIL_ARCH_BIG_ENDIAN=0",
@@ -345,7 +350,7 @@ def main() -> int:
     mm_obj = obj_dir / "NativeAdrenoMetalV2.o"
     jobs.append((
         [
-            clangxx, *common_flags, "-std=c++20", "-fobjc-arc",
+            clangxx, *common_flags, *lto_flags, "-std=c++20", "-fobjc-arc",
             "-Wno-deprecated-declarations",
             "-Wno-missing-field-initializers",
             f'-DNATIVE_METAL_BUILD_ID="{build_id}"',
@@ -379,7 +384,7 @@ def main() -> int:
     all_objs = [str(obj) for _, obj in jobs]
     run(
         [
-            clangxx, *common_flags, "-bundle",
+            clangxx, *common_flags, *lto_flags, "-bundle",
             *all_objs,
             str(mesa_merged),
             str(ffi_lib),

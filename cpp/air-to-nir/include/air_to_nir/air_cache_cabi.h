@@ -96,6 +96,20 @@ NmAirStatus nm_air_compile_cached(NmAirCompiler *compiler,
                                   NmAirCompiledShader *out_shader,
                                   int *out_cache_hit);
 
+/* Serialize/deserialize cached IR3 shader + reflection directly to/from a memory buffer
+ * (used by unified MMAP shader store without temp files). */
+NmAirCacheStatus nm_air_cache_serialize_buffer(const NmAirCacheKey *key,
+                                               const NmAirCompiledShader *shader,
+                                               uint8_t **out_buf,
+                                               size_t *out_len);
+void nm_air_cache_free_buffer(uint8_t *buf);
+NmAirCacheStatus nm_air_cache_deserialize_buffer(const uint8_t *buf,
+                                                 size_t len,
+                                                 uint32_t chip_id,
+                                                 const NmAirCacheKey *key,
+                                                 int verify_sha256,
+                                                 NmAirCompiledShader *out_shader);
+
 #ifdef __cplusplus
 }
 #endif

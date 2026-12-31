@@ -19,3 +19,4 @@ host-mock = []
 native-metal-schema = { path = "../../schema/rust" }
 metal-plan = { path = "../metal-plan" }
 backend-xnu-adreno = { path = "../backend-xnu-adreno" }
+nm-shader-store = { path = "../nm-shader-store" }

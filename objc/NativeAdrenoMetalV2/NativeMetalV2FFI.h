@@ -1224,6 +1224,32 @@ int32_t nm_v2_host_test_ubwc_set_ubw0_unsupported(NmV2Device *dev, uint32_t unsu
 uint64_t nm_v2_host_test_resource_kernel_handle(NmV2Device *dev, uint64_t token_id);
 #endif
 
+/* Unified Lock-Free MMAP Persistent Shader & PSO Artifact Store (Rust nm-shader-store, r512) */
+typedef struct NmShaderStoreHandle NmShaderStoreHandle;
+#define NM_SHADER_STORE_NS_MSL 1u
+#define NM_SHADER_STORE_NS_AIR 2u
+#define NM_SHADER_STORE_NS_PSO 3u
+
+NmShaderStoreHandle *nm_shader_store_open(const char *dir_utf8, uint64_t rev_hash);
+void nm_shader_store_close(NmShaderStoreHandle *store);
+int32_t nm_shader_store_get(const NmShaderStoreHandle *store,
+                            uint8_t ns,
+                            uint32_t chip_id,
+                            const uint8_t key32[32],
+                            uint8_t **out_buf,
+                            size_t *out_len);
+void nm_shader_store_free_buf(uint8_t *buf, size_t len);
+int32_t nm_shader_store_put(const NmShaderStoreHandle *store,
+                            uint8_t ns,
+                            uint32_t chip_id,
+                            const uint8_t key32[32],
+                            const uint8_t *data,
+                            size_t len);
+void nm_shader_store_get_stats(const NmShaderStoreHandle *store,
+                               uint64_t *out_hits,
+                               uint64_t *out_misses,
+                               uint64_t *out_puts);
+
 #ifdef __cplusplus
 }
 #endif

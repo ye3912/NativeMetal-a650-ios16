@@ -5779,10 +5779,209 @@ bool lower_fs_deriv_to_shfl_xor(nir_shader *nir, uint32_t chip_id) {
     return changed;
 }
 
+
+struct NirFeatureSummary {
+    uint32_t instr_count = 0;
+    uint32_t sy_load_count = 0;
+    bool has_loop = false;
+    bool has_fp16 = false;
+    bool has_atomic = false;
+    bool has_ssbo = false;
+    bool has_global = false;
+    bool has_txf = false;
+    bool has_flog2_or_pow = false;
+    bool has_fsqrt_rsq = false;
+    bool has_frcp = false;
+    bool has_bitops = false;
+    bool has_sub16_unpack = false;
+    bool has_imul = false;
+};
+
+bool shader_has_loop(const nir_shader *nir);
+static NirFeatureSummary scan_nir_features(const nir_shader *nir) {
+    NirFeatureSummary s{};
+    if (!nir) return s;
+    s.has_loop = shader_has_loop(nir);
+    nir_foreach_function_impl (impl, const_cast<nir_shader *>(nir)) {
+        nir_foreach_block (block, impl) {
+            nir_foreach_instr (instr, block) {
+                ++s.instr_count;
+                switch (instr->type) {
+                case nir_instr_type_alu: {
+                    const nir_alu_instr *alu = nir_instr_as_alu(instr);
+                    if (alu->def.bit_size == 16) s.has_fp16 = true;
+                    const unsigned nsrc = nir_op_infos[alu->op].num_inputs;
+                    for (unsigned i = 0; i < nsrc; ++i) {
+                        if (nir_src_bit_size(alu->src[i].src) == 16) {
+                            s.has_fp16 = true;
+                            break;
+                        }
+                    }
+                    switch (alu->op) {
+                    case nir_op_flog2:
+                    case nir_op_fexp2:
+                    case nir_op_fpow:
+                        s.has_flog2_or_pow = true;
+                        break;
+                    case nir_op_fsqrt:
+                    case nir_op_frsq:
+                        s.has_fsqrt_rsq = true;
+                        break;
+                    case nir_op_frcp:
+                    case nir_op_fdiv:
+                        s.has_frcp = true;
+                        break;
+                    case nir_op_ushr:
+                    case nir_op_ishl:
+                    case nir_op_ishr:
+                    case nir_op_ior:
+                    case nir_op_iand:
+                    case nir_op_ubitfield_extract:
+                    case nir_op_ibitfield_extract:
+                    case nir_op_bitfield_insert:
+                    case nir_op_bitfield_reverse:
+                        s.has_bitops = true;
+                        break;
+                    case nir_op_unpack_32_2x16:
+                    case nir_op_unpack_32_4x8:
+                    case nir_op_unpack_half_2x16:
+                    case nir_op_unpack_unorm_4x8:
+                    case nir_op_unpack_snorm_4x8:
+                    case nir_op_unpack_unorm_2x16:
+                    case nir_op_unpack_snorm_2x16:
+                    case nir_op_u2f32:
+                    case nir_op_u2f16:
+                        s.has_sub16_unpack = true;
+                        break;
+                    case nir_op_imul:
+                    case nir_op_imul_2x32_64:
+                    case nir_op_umul_2x32_64:
+                        s.has_imul = true;
+                        break;
+                    default:
+                        break;
+                    }
+                    break;
+                }
+                case nir_instr_type_tex: {
+                    const nir_tex_instr *tex = nir_instr_as_tex(instr);
+                    ++s.sy_load_count;
+                    if (tex->op == nir_texop_txf || tex->op == nir_texop_txf_ms) {
+                        s.has_txf = true;
+                    }
+                    if (tex->def.bit_size == 16) s.has_fp16 = true;
+                    break;
+                }
+                case nir_instr_type_intrinsic: {
+                    const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                    switch (intr->intrinsic) {
+                    case nir_intrinsic_ssbo_atomic:
+                    case nir_intrinsic_ssbo_atomic_swap:
+                    case nir_intrinsic_global_atomic:
+                    case nir_intrinsic_global_atomic_swap:
+                    case nir_intrinsic_shared_atomic:
+                    case nir_intrinsic_shared_atomic_swap:
+                    case nir_intrinsic_bindless_image_atomic:
+                    case nir_intrinsic_bindless_image_atomic_swap:
+                        s.has_atomic = true;
+                        s.has_ssbo = true;
+                        ++s.sy_load_count;
+                        break;
+                    case nir_intrinsic_load_ssbo:
+                    case nir_intrinsic_load_ssbo_ir3:
+                    case nir_intrinsic_store_ssbo:
+                    case nir_intrinsic_store_ssbo_ir3:
+                    case nir_intrinsic_get_ssbo_size:
+                        s.has_ssbo = true;
+                        if (intr->intrinsic == nir_intrinsic_load_ssbo ||
+                            intr->intrinsic == nir_intrinsic_load_ssbo_ir3) {
+                            ++s.sy_load_count;
+                        }
+                        break;
+                    case nir_intrinsic_load_global:
+                    case nir_intrinsic_load_global_ir3:
+                    case nir_intrinsic_load_global_constant:
+                    case nir_intrinsic_store_global:
+                    case nir_intrinsic_store_global_ir3:
+                        s.has_global = true;
+                        if (intr->intrinsic != nir_intrinsic_store_global &&
+                            intr->intrinsic != nir_intrinsic_store_global_ir3) {
+                            ++s.sy_load_count;
+                        }
+                        break;
+                    case nir_intrinsic_bindless_image_load:
+                    case nir_intrinsic_image_load:
+                        ++s.sy_load_count;
+                        break;
+                    default:
+                        break;
+                    }
+                    break;
+                }
+                default:
+                    break;
+                }
+            }
+        }
+    }
+    return s;
+}
+
+static bool nm_output_slot_used_for_binning(int slot) {
+    return slot == VARYING_SLOT_POS ||
+           slot == VARYING_SLOT_PSIZ ||
+           slot == VARYING_SLOT_LAYER ||
+           slot == VARYING_SLOT_VIEWPORT ||
+           slot == VARYING_SLOT_CLIP_DIST0 ||
+           slot == VARYING_SLOT_CLIP_DIST1 ||
+           slot == VARYING_SLOT_CULL_DIST0 ||
+           slot == VARYING_SLOT_CULL_DIST1 ||
+           slot == VARYING_SLOT_PRIMITIVE_SHADING_RATE;
+}
+
+static bool early_strip_nonbinning_vs_outputs(nir_shader *nir) {
+    if (!nir || nir->info.stage != MESA_SHADER_VERTEX) return false;
+    bool progress = false;
+    nir_foreach_function_impl (impl, nir) {
+        bool impl_changed = false;
+        nir_foreach_block (block, impl) {
+            nir_foreach_instr_safe (instr, block) {
+                if (instr->type != nir_instr_type_intrinsic) continue;
+                nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                if (intr->intrinsic == nir_intrinsic_store_deref) {
+                    nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
+                    if (!d || !nir_deref_mode_is(d, nir_var_shader_out)) continue;
+                    nir_variable *var = nir_deref_instr_get_variable(d);
+                    if (var && !nm_output_slot_used_for_binning(var->data.location)) {
+                        nir_instr_remove(instr);
+                        impl_changed = true;
+                    }
+                } else if (intr->intrinsic == nir_intrinsic_store_output) {
+                    const nir_io_semantics io = nir_intrinsic_io_semantics(intr);
+                    if (!nm_output_slot_used_for_binning(io.location)) {
+                        nir_instr_remove(instr);
+                        impl_changed = true;
+                    }
+                }
+            }
+        }
+        if (impl_changed) {
+            nir_progress(true, impl, nir_metadata_control_flow);
+            progress = true;
+        }
+    }
+    if (progress) {
+        nir_opt_dce(nir);
+        nir_remove_dead_variables(nir, nir_var_shader_out, nullptr);
+    }
+    return progress;
+}
+
 bool run_frontend_nir_passes(nir_shader *nir, std::string &budget_err,
                              bool has_imageblock_write = false,
                              uint32_t chip_id = 0u,
-                             bool *out_used_shfl_deriv = nullptr) {
+                             bool *out_used_shfl_deriv = nullptr,
+                             bool binning_pass = false) {
     nir_lower_continue_constructs(nir);
     promote_readonly_ssbo_can_reorder(nir);
     mark_readonly_global_loads(nir);
@@ -5797,6 +5996,9 @@ bool run_frontend_nir_passes(nir_shader *nir, std::string &budget_err,
     nir_opt_combine_stores(nir, nir_var_all);
     nir_lower_vars_to_ssa(nir);
     nir_remove_dead_variables(nir, nir_var_function_temp, nullptr);
+    if (binning_pass && nir->info.stage == MESA_SHADER_VERTEX) {
+        early_strip_nonbinning_vs_outputs(nir);
+    }
 
     if (has_imageblock_write && nir->info.stage == MESA_SHADER_COMPUTE) {
         nir_opt_copy_prop(nir);
@@ -11199,16 +11401,15 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     std::string budget_err;
     bool used_shfl_deriv = false;
     if (!run_frontend_nir_passes(nir, budget_err, res.meta.has_imageblock_write,
-                                 chip_id, &used_shfl_deriv)) {
+                                 chip_id, &used_shfl_deriv, opts.binning_pass)) {
         ralloc_free(nir);
         res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
         res.error_detail = std::move(budget_err);
         return res;
     }
-    // Lower floating-point atomics (fadd/fmin/fmax on SSBO/global/shared/bindless image) via
-    // Mesa's standard IEEE-754 CAS loop (`nir_lower_atomics`), since Adreno A6xx/A7xx IR3 only
-    // provides native integer atomics + cmpxchg.
-    {
+    const NirFeatureSummary pre_feat = scan_nir_features(nir);
+
+    if (pre_feat.has_atomic) {
         auto adreno_supports_atomic = [](const nir_instr *instr, const void *) -> bool {
             if (instr->type != nir_instr_type_intrinsic) return true;
             const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
@@ -11231,8 +11432,10 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
             nir_opt_dce(nir);
         }
     }
-    narrow_readonly_buffer_bindings(nir, res.meta);
-    promote_const_offset_ro_ssbo_to_ubo(nir, res.meta);
+    if (pre_feat.has_ssbo) {
+        narrow_readonly_buffer_bindings(nir, res.meta);
+        promote_const_offset_ro_ssbo_to_ubo(nir, res.meta);
+    }
     NmAirReflection ubo_div_refl{};
     apply_and_reflect_ubo_div_specs(nir, opts, ubo_div_refl);
 
@@ -11275,11 +11478,14 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     }
 
     auto run_post_unroll_frontend_tail = [compiler](nir_shader *s) {
-        promote_readonly_ssbo_can_reorder(s);
-        mark_readonly_global_loads(s);
-        peel_global_const_offset(s);
-        rewrite_disjoint_ior_to_iadd(s);
-        if (opt_lower_addr_imul_to_24bit(s)) {
+        const NirFeatureSummary tf = scan_nir_features(s);
+        if (tf.has_ssbo) promote_readonly_ssbo_can_reorder(s);
+        if (tf.has_global) {
+            mark_readonly_global_loads(s);
+            peel_global_const_offset(s);
+        }
+        if (tf.has_bitops) rewrite_disjoint_ior_to_iadd(s);
+        if (tf.has_imul && opt_lower_addr_imul_to_24bit(s)) {
             nir_opt_algebraic(s);
             nir_opt_cse(s);
             nir_opt_copy_prop(s);
@@ -11288,10 +11494,10 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
             nir_opt_copy_prop(s);
             nir_opt_dce(s);
         }
-        opt_sink_loop_sfu_into_if(s);
-        lower_ssbo_sub16_and_unaligned(s);
+        if (tf.has_loop) opt_sink_loop_sfu_into_if(s);
+        if (tf.has_ssbo) lower_ssbo_sub16_and_unaligned(s);
         mark_nonuniform_bindless_accesses(s);
-        if (!legacy_v34_mode() && compiler->gen < 8u) {
+        if (!legacy_v34_mode() && compiler->gen < 8u && tf.has_fp16) {
             widen_fp16_div_for_ftz(s);
             promote_fp16_subnormal_chains(s);
         }
@@ -11303,15 +11509,16 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
 
     struct ir3_shader_nir_options ir3_nir_opts{};
     ir3_finalize_nir(compiler, &ir3_nir_opts, nir);
+    const NirFeatureSummary post_feat = scan_nir_features(nir);
     if (!legacy_v34_mode()) {
         disable_dynamic_ubo_push(nir);
-        fold_bit_permutations_to_bfrev(nir);
-        fold_half_integer_pow(nir);
-        fold_sqrt_with_rsq(nir);
-        fold_rcp_square(nir);
-        simplify_sub16_unpack_and_rcp_chain(nir);
-        fold_bool_float_sum_and_loop_log2_ratio(nir);
-        opt_txf_floor_half_and_guarded_inc_select(nir);
+        if (post_feat.has_bitops) fold_bit_permutations_to_bfrev(nir);
+        if (post_feat.has_flog2_or_pow) fold_half_integer_pow(nir);
+        if (post_feat.has_fsqrt_rsq) fold_sqrt_with_rsq(nir);
+        if (post_feat.has_frcp) fold_rcp_square(nir);
+        if (post_feat.has_sub16_unpack || post_feat.has_frcp) simplify_sub16_unpack_and_rcp_chain(nir);
+        if (post_feat.has_loop || post_feat.has_flog2_or_pow) fold_bool_float_sum_and_loop_log2_ratio(nir);
+        if (post_feat.has_txf) opt_txf_floor_half_and_guarded_inc_select(nir);
     }
     // v302: Loop-Invariant Code Motion (nir_opt_licm) AFTER ir3_finalize_nir (so fdiv -> fmul+frcp
     // is already split, exposing loop-invariant frcp(ray_dir) in raymarch loops!) and BEFORE
@@ -11398,8 +11605,8 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         ralloc_free(pre_global_ir3_nir);
         pre_global_ir3_nir = nullptr;
     }
-    lower_ssbo_aligned_offset_shift(nir);
-    if (!legacy_v34_mode()) loop_iv_strength_reduce(nir);
+    if (post_feat.has_ssbo) lower_ssbo_aligned_offset_shift(nir);
+    if (!legacy_v34_mode() && post_feat.has_loop) loop_iv_strength_reduce(nir);
     mark_nonuniform_bindless_accesses(nir);
 
     // Hard compile-time safety invariant (v9): ensure no 8-bit or align-1 SSBO intrinsic reaches
@@ -11662,21 +11869,29 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         }
         return 4u;
     }();
+    const bool is_a650_gen6 = (compiler->gen == 6 && compiler->reg_size_vec4 == 64);
+    const bool trivial_shader = (post_feat.instr_count < 28u && !post_feat.has_loop);
+    const bool can_benefit_tight_sy = (post_feat.sy_load_count >= 4u);
     const bool eligible_single_on_spill =
-        s_single_on_spill &&
+        !opts.binning_pass && !trivial_shader && s_single_on_spill &&
         (entry.stage == AirStage::Compute || entry.stage == AirStage::Fragment) &&
         sh_opts.real_wavesize == IR3_SINGLE_OR_DOUBLE;
     const uint32_t cs_wg_size = res.meta.local_size[0] * res.meta.local_size[1] * res.meta.local_size[2];
+    // On Adreno 650 (gen==6, reg_size_vec4=64), Mesa's ir3_should_double_threadsize now selects
+    // W128 directly for fr<=16 on the FIRST compile pass, so W128/tight_sy retries are ONLY
+    // useful when the shader actually has >=4 (sy) loads or loops!
     const bool eligible_w128_retry =
-        !legacy_v34_mode() && s_w128_max_reg > 12 &&
+        !opts.binning_pass && !trivial_shader && !legacy_v34_mode() && s_w128_max_reg > 12 &&
         sh_opts.real_wavesize == IR3_SINGLE_OR_DOUBLE && !res.meta.uses_subgroups &&
+        (!is_a650_gen6 || can_benefit_tight_sy || post_feat.has_loop) &&
         (entry.stage == AirStage::Fragment ||
          (entry.stage == AirStage::Compute && cs_wg_size >= 128u));
     const bool eligible_cs_w8_occ_retry =
-        !legacy_v34_mode() && !s_no_w8_occ_retry &&
+        !opts.binning_pass && !trivial_shader && !legacy_v34_mode() && !s_no_w8_occ_retry &&
+        (!is_a650_gen6 || can_benefit_tight_sy || post_feat.has_loop) &&
         entry.stage == AirStage::Compute;
     const bool eligible_cs_single_low_occ =
-        s_cs_single_low_occ &&
+        !opts.binning_pass && !trivial_shader && s_cs_single_low_occ &&
         entry.stage == AirStage::Compute &&
         sh_opts.real_wavesize == IR3_SINGLE_OR_DOUBLE &&
         !(res.meta.uses_subgroups && cs_wg_size > 64u);
@@ -12290,14 +12505,19 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
                 w128_retry_nir = nullptr;
             }
 
-            if (tight_base_nir && !s_no_tight_sy_w128 &&
+            const bool a650_w6_achievable =
+                !is_a650_gen6 ||
+                (can_benefit_tight_sy && cur_regs <= 14u);
+            if (tight_base_nir && !s_no_tight_sy_w128 && a650_w6_achievable &&
                 (!v->info.double_threadsize || v->info.max_waves < 6)) {
                 struct TightSyGuard {
                     explicit TightSyGuard(int cap) { ir3_sched_set_tight_sy_cap(cap); }
                     ~TightSyGuard() { ir3_sched_set_tight_sy_cap(0); }
                 };
-                const int caps[3] = {12, 6, 4};
-                for (int ci = 0; ci < 3 && (!v->info.double_threadsize || v->info.max_waves < 6); ++ci) {
+                // Default sy_cap in ir3_sched.c is already 8; cap=12 is looser and never helps.
+                const int caps[2] = {6, 4};
+                const int ncaps = (is_a650_gen6 && post_feat.sy_load_count < 8u) ? 1 : 2;
+                for (int ci = 0; ci < ncaps && (!v->info.double_threadsize || v->info.max_waves < 6); ++ci) {
                     nir_shader *attempt_nir = nir_shader_clone(nullptr, tight_base_nir);
                     struct ir3_shader *s_t = nullptr;
                     struct ir3_shader_variant *v_t = nullptr;
@@ -12499,14 +12719,23 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
                                     : (static_cast<int>(vc->info.max_waves) >= static_cast<int>(v->info.max_waves) + 2);
             };
 
-            if (occ_tight_nir && !s_no_tight_sy_w128) {
-                const int caps[3] = {8, 6, 4};
-                for (int ci = 0; ci < 3 && static_cast<int>(v->info.max_waves) < target_waves; ++ci) {
+            const unsigned cur_occ_regs =
+                v->mergedregs ? std::max<unsigned>(v->info.max_reg + 1, (v->info.max_half_reg + 2) / 2)
+                              : (static_cast<unsigned>(v->info.max_reg + 1) + static_cast<unsigned>((v->info.max_half_reg + 2) / 2));
+            const bool a650_occ_achievable =
+                !is_a650_gen6 ||
+                (can_benefit_tight_sy && (!want_w128_w8 || cur_occ_regs <= 12u));
+            if (occ_tight_nir && !s_no_tight_sy_w128 && a650_occ_achievable) {
+                // Default sy_cap in ir3_sched.c is already 8; retrying cap=8 was a 100% duplicate compile!
+                const int caps[2] = {6, 4};
+                const int ncaps = (is_a650_gen6 && !has_loops && post_feat.sy_load_count < 8u) ? 1 : 2;
+                for (int ci = 0; ci < ncaps && static_cast<int>(v->info.max_waves) < target_waves; ++ci) {
+                    const bool is_last = (ci + 1 == ncaps);
                     nir_shader *attempt_nir =
-                        (ci < 2 || eligible_cs_single_low_occ)
+                        (!is_last || eligible_cs_single_low_occ)
                             ? nir_shader_clone(nullptr, occ_tight_nir)
                             : occ_tight_nir;
-                    if (ci == 2 && !eligible_cs_single_low_occ) occ_tight_nir = nullptr;
+                    if (is_last && !eligible_cs_single_low_occ) occ_tight_nir = nullptr;
                     struct ir3_shader *s_t = nullptr;
                     struct ir3_shader_variant *v_t = nullptr;
                     {

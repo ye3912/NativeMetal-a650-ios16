@@ -591,12 +591,12 @@ inline bool patch_sds_template(const uint32_t *tmpl_words,
     return true;
 }
 
-inline Status store(const char *cache_dir,
-                    bool metal_sandbox_naming,
-                    const Key &key,
-                    const char *compiler_rev,
-                    const Record &rec) {
-    if (!cache_dir || !cache_dir[0] || !compiler_rev || !compiler_rev[0] || !detail::valid_key(key)) {
+inline Status serialize_buffer(const Key &key,
+                               const char *compiler_rev,
+                               const Record &rec,
+                               std::vector<uint8_t> &file_buf,
+                               bool compute_sha256 = false) {
+    if (!compiler_rev || !compiler_rev[0]) {
         return Status::ErrInvalid;
     }
     if (rec.sds_word_count > kMaxSdsWords || rec.bin_sds_word_count > kMaxSdsWords ||
@@ -673,7 +673,7 @@ inline Status store(const char *cache_dir,
         ((static_cast<uint32_t>(rec.bin_sds_relocs.kind) & 0x3u) << 6u) |
         (lk.ext2_has_psize ? (1u << 8u) : 0u);
 
-    std::vector<uint8_t> file_buf;
+    file_buf.clear();
     file_buf.reserve(128u + payload.size());
     detail::put_u32(file_buf, kMagic);
     detail::put_u32(file_buf, kFormatVersion);
@@ -688,10 +688,24 @@ inline Status store(const char *cache_dir,
     if (file_buf.size() != 96u) return Status::ErrInvalid;
 
     uint8_t file_sha[32]{};
-    detail::sha256_two_part(file_buf.data(), 96u, payload.data(), payload.size(), file_sha);
+    if (compute_sha256) {
+        detail::sha256_two_part(file_buf.data(), 96u, payload.data(), payload.size(), file_sha);
+    }
     detail::put_bytes(file_buf, file_sha, 32u);
     if (file_buf.size() != 128u) return Status::ErrInvalid;
     detail::put_bytes(file_buf, payload.data(), payload.size());
+    return Status::Stored;
+}
+
+inline Status store(const char *cache_dir,
+                    bool metal_sandbox_naming,
+                    const Key &key,
+                    const char *compiler_rev,
+                    const Record &rec) {
+    if (!cache_dir || !cache_dir[0] || !detail::valid_key(key)) return Status::ErrInvalid;
+    std::vector<uint8_t> file_buf;
+    const Status enc_st = serialize_buffer(key, compiler_rev, rec, file_buf, /*compute_sha256=*/true);
+    if (enc_st != Status::Stored) return enc_st;
 
     const std::string sub = cache_subdir_path(cache_dir, key, metal_sandbox_naming);
     if (!detail::mkdir_p(sub, !metal_sandbox_naming)) return Status::ErrIo;
@@ -751,6 +765,14 @@ inline Status store(const char *cache_dir,
     return Status::Stored;
 }
 
+inline Status deserialize_buffer(const uint8_t *raw_data,
+                                 size_t raw_size,
+                                 uint32_t chip_id,
+                                 const Key &key,
+                                 const char *compiler_rev,
+                                 Record &out_rec,
+                                 bool verify_sha256 = false);
+
 inline Status load(const char *cache_dir,
                    bool metal_sandbox_naming,
                    uint32_t chip_id,
@@ -790,8 +812,23 @@ inline Status load(const char *cache_dir,
     }
     (void)::close(fd);
     if (got != raw.size()) return Status::ErrCorrupt;
+    return deserialize_buffer(raw.data(), raw.size(), chip_id, key, compiler_rev, out_rec, /*verify_sha256=*/true);
+}
 
-    detail::Reader rd{raw.data(), raw.size(), 0u};
+inline Status deserialize_buffer(const uint8_t *raw_data,
+                                 size_t raw_size,
+                                 uint32_t chip_id,
+                                 const Key &key,
+                                 const char *compiler_rev,
+                                 Record &out_rec,
+                                 bool verify_sha256) {
+    out_rec = Record{};
+    if (!raw_data || raw_size < 128u || raw_size > kMaxFileBytes ||
+        !compiler_rev || !compiler_rev[0]) {
+        return Status::ErrCorrupt;
+    }
+
+    detail::Reader rd{raw_data, raw_size, 0u};
     uint32_t magic = 0u, fmt_ver = 0u, file_chip = 0u, payload_bytes = 0u;
     uint32_t rev_len = 0u, sds_cnt = 0u, bin_sds_cnt = 0u, flags = 0u;
     uint32_t reserved[8]{};
@@ -807,15 +844,17 @@ inline Status load(const char *cache_dir,
     for (int i = 0; i < 8; ++i) {
         if (reserved[i] != 0u) return Status::ErrCorrupt;
     }
-    if (payload_bytes != raw.size() - 128u || rev_len == 0u || rev_len > 1024u ||
+    if (payload_bytes != raw_size - 128u || rev_len == 0u || rev_len > 1024u ||
         sds_cnt > kMaxSdsWords || bin_sds_cnt > kMaxSdsWords) {
         return Status::ErrCorrupt;
     }
     if ((flags & ~0x1FFu) != 0u) return Status::ErrCorrupt;
 
-    uint8_t calc_sha[32]{};
-    detail::sha256_two_part(raw.data(), 96u, raw.data() + 128u, payload_bytes, calc_sha);
-    if (std::memcmp(calc_sha, file_sha, 32u) != 0) return Status::ErrCorrupt;
+    if (verify_sha256) {
+        uint8_t calc_sha[32]{};
+        detail::sha256_two_part(raw_data, 96u, raw_data + 128u, payload_bytes, calc_sha);
+        if (std::memcmp(calc_sha, file_sha, 32u) != 0) return Status::ErrCorrupt;
+    }
 
     std::string file_rev(rev_len, '\0');
     if (!rd.get_bytes(file_rev.data(), rev_len)) return Status::ErrCorrupt;
@@ -869,7 +908,7 @@ inline Status load(const char *cache_dir,
     for (int i = 0; i < 16 && ok; ++i) ok = rd.get_u16(rec.bin_vfd_dst_regid[i]);
     for (uint32_t i = 0u; i < bin_sds_cnt && ok; ++i) ok = rd.get_u32(rec.bin_sds_words[i]);
 
-    if (!ok || rd.pos != raw.size() || rec.bin_vfd_attr_count > 16u) {
+    if (!ok || rd.pos != raw_size || rec.bin_vfd_attr_count > 16u) {
         return Status::ErrCorrupt;
     }
 

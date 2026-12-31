@@ -467,6 +467,7 @@ typedef struct NmAirFunctionDesc {
     uint32_t lang_minor;
     uint64_t bitcode_size;
     uint8_t  sha256[32];
+    uint64_t bitcode_offset; /* Byte offset of raw/unwrapped bitcode within metallib_bytes (0 if unavailable) */
 } NmAirFunctionDesc;
 
 NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compiler);

@@ -1259,3 +1259,555 @@ index 1fb88bf..d7aa739 100644
        return true;
  
     if (ctx->ss_index - ctx->first_outstanding_ss_index >= 8 && is_ss_producer(instr))
+diff --git a/src/freedreno/ir3/ir3.h b/src/freedreno/ir3/ir3.h
+--- a/src/freedreno/ir3/ir3.h
++++ b/src/freedreno/ir3/ir3.h
+@@ -3374,6 +3374,9 @@
+    bool force_ss;
+    bool force_sy;
+ 
++   /* Non-empty summary bitmask for fast-path ir3_required_sync_flags & apply_{ss,sy}. */
++   uint16_t active_mask;
++
+    /* Each of these arrays contains the cycle when the corresponding register
+     * becomes "ready" i.e. does not require any more nops. There is a special
+     * mechanism to let ALU instructions read compatible (i.e. same halfness)
+diff --git a/src/freedreno/ir3/ir3.c b/src/freedreno/ir3/ir3.c
+--- a/src/freedreno/ir3/ir3.c
++++ b/src/freedreno/ir3/ir3.c
+@@ -233,6 +233,11 @@
+       if (!v->ir || uses_significant_16bit_alu(v)) {
+          /* Check that doubling the threadsize wouldn't exceed the regfile size */
+          return regs_count * 2 <= compiler->reg_size_vec4;
++      } else if (compiler->gen == 6 && compiler->reg_size_vec4 == 64 && v->type == MESA_SHADER_FRAGMENT) {
++         /* Adreno 650 (a6xx_gen3, reg_size_vec4=64): allow W128 up to 16 full regs
++          * (>= 4 W128 waves = 512 threads/SP) directly on the first compile pass,
++          * eliminating redundant W64->W128 recompilation without losing occupancy. */
++         return regs_count * 2 <= compiler->reg_size_vec4 / 2;
+       } else {
+          return regs_count * 2 <= compiler->reg_size_vec4 / 4;
+       }
+diff --git a/src/freedreno/ir3/ir3_legalize.c b/src/freedreno/ir3/ir3_legalize.c
+--- a/src/freedreno/ir3/ir3_legalize.c
++++ b/src/freedreno/ir3/ir3_legalize.c
+@@ -43,21 +43,37 @@
+    struct ir3_legalize_state state;
+ };
+ 
++enum {
++   IR3_LEG_SS                 = (1u << 0),
++   IR3_LEG_SY                 = (1u << 1),
++   IR3_LEG_SS_SCALAR          = (1u << 2),
++   IR3_LEG_SS_WAR             = (1u << 3),
++   IR3_LEG_SS_OR_SY_WAR       = (1u << 4),
++   IR3_LEG_SS_SCALAR_WAR      = (1u << 5),
++   IR3_LEG_SS_OR_SY_SCAL_WAR  = (1u << 6),
++   IR3_LEG_SY_WAR             = (1u << 7),
++   IR3_LEG_CONST_SS           = (1u << 8),
++   IR3_LEG_CONST_SY           = (1u << 9),
++};
++
+ static inline bool
+ needs_ss_war(struct ir3_legalize_state *state, struct ir3_register *dst,
+              bool is_scalar_alu, enum ir3_instruction_flags cur_flags)
+ {
+-   if (regmask_get(&state->needs_ss_war, dst))
++   const uint16_t active = state->active_mask;
++   if ((active & IR3_LEG_SS_WAR) && regmask_get(&state->needs_ss_war, dst))
+       return true;
+    if (!(cur_flags & IR3_INSTR_SY) &&
++       (active & IR3_LEG_SS_OR_SY_WAR) &&
+        regmask_get(&state->needs_ss_or_sy_war, dst)) {
+       return true;
+    }
+ 
+-   if (!is_scalar_alu) {
+-      if (regmask_get(&state->needs_ss_scalar_war, dst))
++   if (!is_scalar_alu && (active & (IR3_LEG_SS_SCALAR_WAR | IR3_LEG_SS_OR_SY_SCAL_WAR))) {
++      if ((active & IR3_LEG_SS_SCALAR_WAR) && regmask_get(&state->needs_ss_scalar_war, dst))
+          return true;
+       if (!(cur_flags & IR3_INSTR_SY) &&
++          (active & IR3_LEG_SS_OR_SY_SCAL_WAR) &&
+           regmask_get(&state->needs_ss_or_sy_scalar_war, dst)) {
+          return true;
+       }
+@@ -69,7 +85,7 @@
+ static inline bool
+ needs_sy_war(struct ir3_legalize_state *state, struct ir3_register *dst)
+ {
+-   return regmask_get(&state->needs_sy_war, dst);
++   return (state->active_mask & IR3_LEG_SY_WAR) && regmask_get(&state->needs_sy_war, dst);
+ }
+ 
+ enum ir3_instruction_flags
+@@ -81,107 +97,110 @@
+       return IR3_INSTR_SS | IR3_INSTR_SY;
+    }
+ 
+-   enum ir3_instruction_flags flags = 0;
+-   bool n_is_scalar_alu = is_scalar_alu(n, compiler);
++   const uint16_t active = state->active_mask;
++   if (!active && !state->force_ss && !state->force_sy) {
++      return 0;
++   }
+ 
++   enum ir3_instruction_flags flags = 0;
+    if (state->force_ss) {
+       flags |= IR3_INSTR_SS;
+    }
+-
+    if (state->force_sy) {
+       flags |= IR3_INSTR_SY;
+    }
++   if ((flags & (IR3_INSTR_SS | IR3_INSTR_SY)) == (IR3_INSTR_SS | IR3_INSTR_SY)) {
++      return flags;
++   }
+ 
+-   /* NOTE: consider dst register too.. it could happen that
+-    * texture sample instruction (for example) writes some
+-    * components which are unused.  A subsequent instruction
+-    * that writes the same register can race w/ the sam instr
+-    * resulting in undefined results:
+-    */
+-   for (unsigned i = 0; i < n->dsts_count + n->srcs_count; i++) {
+-      struct ir3_register *reg;
+-      if (i < n->dsts_count)
+-         reg = n->dsts[i];
+-      else
+-         reg = n->srcs[i - n->dsts_count];
+-
+-      if (reg->flags & IR3_REG_DUMMY)
+-         continue;
+-
+-      if (is_reg_gpr(reg)) {
+-
+-         /* TODO: we probably only need (ss) for alu
+-          * instr consuming sfu result.. need to make
+-          * some tests for both this and (sy)..
+-          */
+-         if (regmask_get(&state->needs_ss, reg)) {
+-            flags |= IR3_INSTR_SS;
+-         }
++   const bool check_scalar = (active & (IR3_LEG_SS_SCALAR | IR3_LEG_SS_SCALAR_WAR | IR3_LEG_SS_OR_SY_SCAL_WAR)) != 0;
++   bool n_is_scalar_alu = check_scalar ? is_scalar_alu(n, compiler) : false;
+ 
+-         /* There is a fast feedback path for scalar ALU instructions which
+-          * only takes 1 cycle of latency, similar to the normal 3 cycle
+-          * latency path for ALU instructions. For this fast path the
+-          * producer and consumer must use the same register size (i.e. no
+-          * writing a full register and then reading half of it or vice
+-          * versa). If we don't hit this path, either because of a mismatched
+-          * size or a read via the regular ALU, then the write latency is
+-          * variable and we must use (ss) to wait for the scalar ALU. This is
+-          * different from the fixed 6 cycle latency for mismatched vector
+-          * ALU accesses.
+-          */
+-         if (n_is_scalar_alu) {
+-            /* Check if we have a mismatched size RaW dependency */
+-            if (regmask_get((reg->flags & IR3_REG_HALF)
+-                               ? &state->needs_ss_scalar_half
+-                               : &state->needs_ss_scalar_full,
+-                            reg)) {
+-               flags |= IR3_INSTR_SS;
++   if (active & (IR3_LEG_SS | IR3_LEG_SY | IR3_LEG_SS_SCALAR | IR3_LEG_CONST_SS | IR3_LEG_CONST_SY)) {
++      for (unsigned i = 0; i < n->dsts_count + n->srcs_count; i++) {
++         struct ir3_register *reg;
++         if (i < n->dsts_count)
++            reg = n->dsts[i];
++         else
++            reg = n->srcs[i - n->dsts_count];
++
++         if (reg->flags & IR3_REG_DUMMY)
++            continue;
++
++         if (is_reg_gpr(reg)) {
++            if (!(flags & IR3_INSTR_SS)) {
++               if ((active & IR3_LEG_SS) && regmask_get(&state->needs_ss, reg)) {
++                  flags |= IR3_INSTR_SS;
++               } else if (active & IR3_LEG_SS_SCALAR) {
++                  if (n_is_scalar_alu) {
++                     if (regmask_get((reg->flags & IR3_REG_HALF)
++                                        ? &state->needs_ss_scalar_half
++                                        : &state->needs_ss_scalar_full,
++                                     reg)) {
++                        flags |= IR3_INSTR_SS;
++                     }
++                  } else {
++                     if (regmask_get(&state->needs_ss_scalar_half, reg) ||
++                         regmask_get(&state->needs_ss_scalar_full, reg)) {
++                        flags |= IR3_INSTR_SS;
++                     }
++                  }
++               }
+             }
+-         } else {
+-            /* check if we have a scalar -> vector RaW dependency */
+-            if (regmask_get(&state->needs_ss_scalar_half, reg) ||
+-                regmask_get(&state->needs_ss_scalar_full, reg)) {
+-               flags |= IR3_INSTR_SS;
+-            }
+-         }
+ 
+-         if (regmask_get(&state->needs_sy, reg)) {
+-            flags |= IR3_INSTR_SY;
+-         }
+-      } else if ((reg->flags & IR3_REG_CONST)) {
+-         if (reg->flags & IR3_REG_RELATIV) {
+-            /* Since we don't know which const reg is accessed, add sync flags
+-             * if any const reg need them.
+-             */
+-            if (!BITSET_IS_EMPTY(state->needs_ss_for_const)) {
+-               flags |= IR3_INSTR_SS;
+-            }
+-            if (!BITSET_IS_EMPTY(state->needs_sy_for_const)) {
++            if (!(flags & IR3_INSTR_SY) && (active & IR3_LEG_SY) &&
++                regmask_get(&state->needs_sy, reg)) {
+                flags |= IR3_INSTR_SY;
+             }
+-         } else {
+-            if (BITSET_TEST(state->needs_ss_for_const, reg->num)) {
+-               flags |= IR3_INSTR_SS;
++         } else if ((reg->flags & IR3_REG_CONST)) {
++            if (active & (IR3_LEG_CONST_SS | IR3_LEG_CONST_SY)) {
++               if (reg->flags & IR3_REG_RELATIV) {
++                  if (!(flags & IR3_INSTR_SS) && (active & IR3_LEG_CONST_SS) &&
++                      !BITSET_IS_EMPTY(state->needs_ss_for_const)) {
++                     flags |= IR3_INSTR_SS;
++                  }
++                  if (!(flags & IR3_INSTR_SY) && (active & IR3_LEG_CONST_SY) &&
++                      !BITSET_IS_EMPTY(state->needs_sy_for_const)) {
++                     flags |= IR3_INSTR_SY;
++                  }
++               } else {
++                  if (!(flags & IR3_INSTR_SS) && (active & IR3_LEG_CONST_SS) &&
++                      BITSET_TEST(state->needs_ss_for_const, reg->num)) {
++                     flags |= IR3_INSTR_SS;
++                  }
++                  if (!(flags & IR3_INSTR_SY) && (active & IR3_LEG_CONST_SY) &&
++                      BITSET_TEST(state->needs_sy_for_const, reg->num)) {
++                     flags |= IR3_INSTR_SY;
++                  }
++               }
+             }
+-            if (BITSET_TEST(state->needs_sy_for_const, reg->num)) {
+-               flags |= IR3_INSTR_SY;
++         } else if (!(reg->flags & (IR3_REG_IMMED | IR3_REG_RT))) {
++            if (!(flags & IR3_INSTR_SS) && (active & IR3_LEG_SS) &&
++                regmask_get(&state->needs_ss, reg)) {
++               flags |= IR3_INSTR_SS;
+             }
+          }
+-      } else if (!(reg->flags & (IR3_REG_IMMED | IR3_REG_RT))) {
+-         if (regmask_get(&state->needs_ss, reg)) {
+-            flags |= IR3_INSTR_SS;
++
++         if ((flags & (IR3_INSTR_SS | IR3_INSTR_SY)) == (IR3_INSTR_SS | IR3_INSTR_SY)) {
++            return flags;
+          }
+       }
+    }
+ 
+-   foreach_dst (reg, n) {
+-      if (reg->flags & (IR3_REG_RT | IR3_REG_DUMMY))
+-         continue;
+-      if (needs_sy_war(state, reg)) {
+-         flags |= IR3_INSTR_SY;
+-      }
+-      if (needs_ss_war(state, reg, n_is_scalar_alu, flags)) {
+-         flags |= IR3_INSTR_SS;
++   if (active & (IR3_LEG_SS_WAR | IR3_LEG_SS_OR_SY_WAR | IR3_LEG_SS_SCALAR_WAR |
++                 IR3_LEG_SS_OR_SY_SCAL_WAR | IR3_LEG_SY_WAR)) {
++      foreach_dst (reg, n) {
++         if (reg->flags & (IR3_REG_RT | IR3_REG_DUMMY))
++            continue;
++         if (!(flags & IR3_INSTR_SY) && needs_sy_war(state, reg)) {
++            flags |= IR3_INSTR_SY;
++         }
++         if (!(flags & IR3_INSTR_SS) && needs_ss_war(state, reg, n_is_scalar_alu, flags)) {
++            flags |= IR3_INSTR_SS;
++         }
++         if ((flags & (IR3_INSTR_SS | IR3_INSTR_SY)) == (IR3_INSTR_SS | IR3_INSTR_SY)) {
++            return flags;
++         }
+       }
+    }
+ 
+@@ -191,25 +210,45 @@
+ static inline void
+ apply_ss(struct ir3_legalize_state *state, bool mergedregs)
+ {
+-   regmask_init(&state->needs_ss_war, mergedregs);
+-   regmask_init(&state->needs_ss_or_sy_war, mergedregs);
+-   regmask_init(&state->needs_ss, mergedregs);
+-   regmask_init(&state->needs_ss_scalar_war, mergedregs);
+-   regmask_init(&state->needs_ss_or_sy_scalar_war, mergedregs);
+-   regmask_init(&state->needs_ss_scalar_full, mergedregs);
+-   regmask_init(&state->needs_ss_scalar_half, mergedregs);
+-   BITSET_ZERO(state->needs_ss_for_const);
++   const uint16_t a = state->active_mask;
++   if (a & IR3_LEG_SS_WAR)
++      regmask_init(&state->needs_ss_war, mergedregs);
++   if (a & IR3_LEG_SS_OR_SY_WAR)
++      regmask_init(&state->needs_ss_or_sy_war, mergedregs);
++   if (a & IR3_LEG_SS)
++      regmask_init(&state->needs_ss, mergedregs);
++   if (a & IR3_LEG_SS_SCALAR_WAR)
++      regmask_init(&state->needs_ss_scalar_war, mergedregs);
++   if (a & IR3_LEG_SS_OR_SY_SCAL_WAR)
++      regmask_init(&state->needs_ss_or_sy_scalar_war, mergedregs);
++   if (a & IR3_LEG_SS_SCALAR) {
++      regmask_init(&state->needs_ss_scalar_full, mergedregs);
++      regmask_init(&state->needs_ss_scalar_half, mergedregs);
++   }
++   if (a & IR3_LEG_CONST_SS)
++      BITSET_ZERO(state->needs_ss_for_const);
++   state->active_mask = a & ~(IR3_LEG_SS | IR3_LEG_SS_SCALAR | IR3_LEG_SS_WAR |
++                              IR3_LEG_SS_OR_SY_WAR | IR3_LEG_SS_SCALAR_WAR |
++                              IR3_LEG_SS_OR_SY_SCAL_WAR | IR3_LEG_CONST_SS);
+    state->force_ss = false;
+ }
+ 
+ static inline void
+ apply_sy(struct ir3_legalize_state *state, bool mergedregs)
+ {
+-   regmask_init(&state->needs_sy, mergedregs);
+-   regmask_init(&state->needs_sy_war, mergedregs);
+-   regmask_init(&state->needs_ss_or_sy_war, mergedregs);
+-   regmask_init(&state->needs_ss_or_sy_scalar_war, mergedregs);
+-   BITSET_ZERO(state->needs_sy_for_const);
++   const uint16_t a = state->active_mask;
++   if (a & IR3_LEG_SY)
++      regmask_init(&state->needs_sy, mergedregs);
++   if (a & IR3_LEG_SY_WAR)
++      regmask_init(&state->needs_sy_war, mergedregs);
++   if (a & IR3_LEG_SS_OR_SY_WAR)
++      regmask_init(&state->needs_ss_or_sy_war, mergedregs);
++   if (a & IR3_LEG_SS_OR_SY_SCAL_WAR)
++      regmask_init(&state->needs_ss_or_sy_scalar_war, mergedregs);
++   if (a & IR3_LEG_CONST_SY)
++      BITSET_ZERO(state->needs_sy_for_const);
++   state->active_mask = a & ~(IR3_LEG_SY | IR3_LEG_SY_WAR | IR3_LEG_SS_OR_SY_WAR |
++                              IR3_LEG_SS_OR_SY_SCAL_WAR | IR3_LEG_CONST_SY);
+    state->force_sy = false;
+ }
+ 
+@@ -232,8 +271,10 @@
+ 
+    bool n_is_scalar_alu = is_scalar_alu(n, compiler);
+ 
+-   if (is_sfu(n) || n->opc == OPC_SHFL)
++   if (is_sfu(n) || n->opc == OPC_SHFL) {
+       regmask_set(&state->needs_ss, n->dsts[0]);
++      state->active_mask |= IR3_LEG_SS;
++   }
+ 
+    foreach_dst (dst, n) {
+       if (dst->flags & IR3_REG_SHARED) {
+@@ -242,93 +283,93 @@
+                regmask_set(&state->needs_ss_scalar_full, dst);
+             else
+                regmask_set(&state->needs_ss_scalar_half, dst);
++            state->active_mask |= IR3_LEG_SS_SCALAR;
+          } else {
+             regmask_set(&state->needs_ss, dst);
++            state->active_mask |= IR3_LEG_SS;
+          }
+       } else if (reg_is_addr1(dst) && n->block->in_early_preamble) {
+          regmask_set(&state->needs_ss, dst);
++         state->active_mask |= IR3_LEG_SS;
+       } else if (dst->flags & IR3_REG_UNIFORM) {
+          regmask_set(&state->needs_ss, dst);
++         state->active_mask |= IR3_LEG_SS;
+       }
+    }
+ 
+    if (is_tex_or_prefetch(n) && !has_dummy_dst(n)) {
+       regmask_set(&state->needs_sy, n->dsts[0]);
++      state->active_mask |= IR3_LEG_SY;
+    } else if ((n->opc == OPC_RESINFO || n->opc == OPC_RESBASE) && !has_dummy_dst(n)) {
+       regmask_set(&state->needs_ss, n->dsts[0]);
++      state->active_mask |= IR3_LEG_SS;
+    } else if (is_load(n)) {
+-      if (is_local_mem_load(n))
++      if (is_local_mem_load(n)) {
+          regmask_set(&state->needs_ss, n->dsts[0]);
+-      else
++         state->active_mask |= IR3_LEG_SS;
++      } else {
+          regmask_set(&state->needs_sy, n->dsts[0]);
++         state->active_mask |= IR3_LEG_SY;
++      }
+    } else if (is_atomic(n->opc)) {
+       if (is_bindless_atomic(n->opc)) {
+          regmask_set(&state->needs_sy, n->srcs[2]);
++         state->active_mask |= IR3_LEG_SY;
+       } else if (is_global_a3xx_atomic(n->opc) ||
+                  is_global_a6xx_atomic(n->opc)) {
+          regmask_set(&state->needs_sy, n->dsts[0]);
++         state->active_mask |= IR3_LEG_SY;
+       } else {
+          regmask_set(&state->needs_ss, n->dsts[0]);
++         state->active_mask |= IR3_LEG_SS;
+       }
+    } else if (n->opc == OPC_PUSH_CONSTS_LOAD_MACRO) {
+       unsigned const_dst = n->push_consts.dst_base;
+       unsigned const_size = n->push_consts.src_size * 2;
+       BITSET_SET_COUNT(state->needs_ss_for_const, const_dst, const_size);
++      state->active_mask |= IR3_LEG_CONST_SS;
+    } else if (n->opc == OPC_STC) {
+       unsigned const_dst = n->cat6.dst_offset;
+       unsigned const_size = n->cat6.iim_val;
+       BITSET_SET_COUNT(state->needs_ss_for_const, const_dst, const_size);
++      state->active_mask |= IR3_LEG_CONST_SS;
+    } else if (n->opc == OPC_LDC_K) {
+       unsigned const_dst = n->cat6.dst_offset;
+       unsigned const_size = n->cat6.iim_val * 4;
+       BITSET_SET_COUNT(state->needs_sy_for_const, const_dst, const_size);
++      state->active_mask |= IR3_LEG_CONST_SY;
+    }
+ 
+    /* both tex/sfu appear to not always immediately consume
+     * their src register(s):
+     */
+    if (is_war_hazard_producer(n)) {
+-      /* These WAR hazards can always be resolved with (ss). However, when
+-       * the reader is a sy-producer, they can also be resolved using (sy)
+-       * because once we have synced the reader's results using (sy), its
+-       * sources have definitely been consumed. We track the two cases
+-       * separately so that we don't add an unnecessary (ss) if a (sy) sync
+-       * already happened.
+-       * For example, this prevents adding the unnecessary (ss) in the
+-       * following sequence:
+-       * sam rd, rs, ...
+-       * (sy)... ; sam synced so consumed its sources
+-       * (ss)write rs ; (ss) unnecessary since rs has been consumed already
+-       */
+       bool needs_ss = is_ss_producer(n) || is_store(n) || n->opc == OPC_STC;
+-
+-      /* It seems like ray_intersection WAR hazards cannot be resolved using
+-       * (ss) and need a (sy) sync instead.
+-       */
+       bool needs_sy = n->opc == OPC_RAY_INTERSECTION;
+ 
+       if (n_is_scalar_alu) {
+-         /* Scalar ALU also does not immediately read its source because it
+-          * is not executed right away, but scalar ALU instructions are
+-          * executed in-order so subsequent scalar ALU instructions don't
+-          * need to wait for previous ones.
+-          */
+          regmask_t *mask = needs_ss ? &state->needs_ss_scalar_war
+                                     : &state->needs_ss_or_sy_scalar_war;
++         const uint16_t bit = needs_ss ? IR3_LEG_SS_SCALAR_WAR : IR3_LEG_SS_OR_SY_SCAL_WAR;
+ 
+          foreach_src (reg, n) {
+             if ((reg->flags & IR3_REG_SHARED) || is_reg_a0(reg)) {
+                regmask_set(mask, reg);
++               state->active_mask |= bit;
+             }
+          }
+       } else {
+          regmask_t *mask = needs_sy   ? &state->needs_sy_war
+                            : needs_ss ? &state->needs_ss_war
+                                       : &state->needs_ss_or_sy_war;
++         const uint16_t bit = needs_sy   ? IR3_LEG_SY_WAR
++                              : needs_ss ? IR3_LEG_SS_WAR
++                                         : IR3_LEG_SS_OR_SY_WAR;
+ 
+          foreach_src (reg, n) {
+             if (!(reg->flags & (IR3_REG_IMMED | IR3_REG_CONST))) {
+                regmask_set(mask, reg);
++               state->active_mask |= bit;
+             }
+          }
+       }
+@@ -348,6 +389,7 @@
+    regmask_init(&state->needs_ss_scalar_half, compiler->mergedregs);
+    regmask_init(&state->needs_ss, compiler->mergedregs);
+    regmask_init(&state->needs_sy, compiler->mergedregs);
++   state->active_mask = 0;
+ }
+ 
+ static struct ir3_legalize_state *
+@@ -382,18 +424,29 @@
+       /* Our input (ss)/(sy) state is based on OR'ing the output
+        * state of all our predecessor blocks
+        */
+-      regmask_or(&state->needs_ss, &state->needs_ss, &pstate->needs_ss);
+-      regmask_or(&state->needs_ss_war, &state->needs_ss_war,
+-                 &pstate->needs_ss_war);
+-      regmask_or(&state->needs_sy_war, &state->needs_sy_war,
+-                 &pstate->needs_sy_war);
+-      regmask_or(&state->needs_ss_or_sy_war, &state->needs_ss_or_sy_war,
+-                 &pstate->needs_ss_or_sy_war);
+-      regmask_or(&state->needs_sy, &state->needs_sy, &pstate->needs_sy);
+-      BITSET_OR(state->needs_ss_for_const, state->needs_ss_for_const,
+-                pstate->needs_ss_for_const);
+-      BITSET_OR(state->needs_sy_for_const, state->needs_sy_for_const,
+-                pstate->needs_sy_for_const);
++      const uint16_t pa = pstate->active_mask;
++      if (pa & IR3_LEG_SS)
++         regmask_or(&state->needs_ss, &state->needs_ss, &pstate->needs_ss);
++      if (pa & IR3_LEG_SS_WAR)
++         regmask_or(&state->needs_ss_war, &state->needs_ss_war,
++                    &pstate->needs_ss_war);
++      if (pa & IR3_LEG_SY_WAR)
++         regmask_or(&state->needs_sy_war, &state->needs_sy_war,
++                    &pstate->needs_sy_war);
++      if (pa & IR3_LEG_SS_OR_SY_WAR)
++         regmask_or(&state->needs_ss_or_sy_war, &state->needs_ss_or_sy_war,
++                    &pstate->needs_ss_or_sy_war);
++      if (pa & IR3_LEG_SY)
++         regmask_or(&state->needs_sy, &state->needs_sy, &pstate->needs_sy);
++      if (pa & IR3_LEG_CONST_SS)
++         BITSET_OR(state->needs_ss_for_const, state->needs_ss_for_const,
++                   pstate->needs_ss_for_const);
++      if (pa & IR3_LEG_CONST_SY)
++         BITSET_OR(state->needs_sy_for_const, state->needs_sy_for_const,
++                   pstate->needs_sy_for_const);
++      state->active_mask |= pa & (IR3_LEG_SS | IR3_LEG_SS_WAR | IR3_LEG_SY_WAR |
++                                  IR3_LEG_SS_OR_SY_WAR | IR3_LEG_SY |
++                                  IR3_LEG_CONST_SS | IR3_LEG_CONST_SY);
+       state->force_ss |= pstate->force_ss;
+       state->force_sy |= pstate->force_sy;
+ 
+@@ -436,19 +489,27 @@
+          continue;
+       }
+ 
+-      regmask_or_shared(&state->needs_ss, &state->needs_ss, &pstate->needs_ss);
+-      regmask_or_shared(&state->needs_ss_scalar_full,
+-                        &state->needs_ss_scalar_full,
+-                        &pstate->needs_ss_scalar_full);
+-      regmask_or_shared(&state->needs_ss_scalar_half,
+-                        &state->needs_ss_scalar_half,
+-                        &pstate->needs_ss_scalar_half);
+-      regmask_or_shared(&state->needs_ss_scalar_war,
+-                        &state->needs_ss_scalar_war,
+-                        &pstate->needs_ss_scalar_war);
+-      regmask_or_shared(&state->needs_ss_or_sy_scalar_war,
+-                        &state->needs_ss_or_sy_scalar_war,
+-                        &pstate->needs_ss_or_sy_scalar_war);
++      const uint16_t pa = pstate->active_mask;
++      if (pa & IR3_LEG_SS)
++         regmask_or_shared(&state->needs_ss, &state->needs_ss, &pstate->needs_ss);
++      if (pa & IR3_LEG_SS_SCALAR) {
++         regmask_or_shared(&state->needs_ss_scalar_full,
++                           &state->needs_ss_scalar_full,
++                           &pstate->needs_ss_scalar_full);
++         regmask_or_shared(&state->needs_ss_scalar_half,
++                           &state->needs_ss_scalar_half,
++                           &pstate->needs_ss_scalar_half);
++      }
++      if (pa & IR3_LEG_SS_SCALAR_WAR)
++         regmask_or_shared(&state->needs_ss_scalar_war,
++                           &state->needs_ss_scalar_war,
++                           &pstate->needs_ss_scalar_war);
++      if (pa & IR3_LEG_SS_OR_SY_SCAL_WAR)
++         regmask_or_shared(&state->needs_ss_or_sy_scalar_war,
++                           &state->needs_ss_or_sy_scalar_war,
++                           &pstate->needs_ss_or_sy_scalar_war);
++      state->active_mask |= pa & (IR3_LEG_SS | IR3_LEG_SS_SCALAR |
++                                  IR3_LEG_SS_SCALAR_WAR | IR3_LEG_SS_OR_SY_SCAL_WAR);
+    }
+ 
+    mesa_shader_stage stage = block->shader->type;

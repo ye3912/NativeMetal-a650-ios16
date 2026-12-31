@@ -793,12 +793,11 @@ NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
     return NM_AIR_OK;
 }
 
-NmAirCacheStatus nm_air_cache_store_ex(const char *cache_dir,
-                                       const NmAirCacheKey *key,
-                                       int metal_sandbox_naming,
-                                       const NmAirCompiledShader *shader) {
-    if (!cache_dir || !cache_dir[0] || !valid_hex_key(key) || !shader ||
-        !shader->ir3_bytes || shader->ir3_byte_count == 0) {
+static NmAirCacheStatus encode_cache_blob(const NmAirCacheKey *key,
+                                          const NmAirCompiledShader *shader,
+                                          bool compute_sha256,
+                                          std::vector<uint8_t> &file_buf) {
+    if (!key || !shader || !shader->ir3_bytes || shader->ir3_byte_count == 0) {
         return NM_AIR_CACHE_ERR_INVALID;
     }
 
@@ -915,7 +914,7 @@ NmAirCacheStatus nm_air_cache_store_ex(const char *cache_dir,
     if (payload.size() > kMaxCacheFileBytes - 128u) {
         return NM_AIR_CACHE_ERR_INVALID;
     }
-    std::vector<uint8_t> file_buf;
+    file_buf.clear();
     file_buf.reserve(128 + payload.size());
     put_u32(file_buf, kCacheMagic);
     put_u32(file_buf, NM_AIR_CACHE_FORMAT_VERSION);
@@ -937,14 +936,52 @@ NmAirCacheStatus nm_air_cache_store_ex(const char *cache_dir,
     if (file_buf.size() != 96) return NM_AIR_CACHE_ERR_INVALID;
 
     uint8_t file_sha[32]{};
-    if (!nm::air::sha256_bytes_two_part(file_buf.data(), 96, payload.data(), payload.size(), file_sha)) {
-        return NM_AIR_CACHE_ERR_IO;
+    if (compute_sha256) {
+        if (!nm::air::sha256_bytes_two_part(file_buf.data(), 96, payload.data(), payload.size(), file_sha)) {
+            return NM_AIR_CACHE_ERR_IO;
+        }
     }
 
     put_bytes(file_buf, file_sha, 32);
     // Header must be exactly 128 bytes
     if (file_buf.size() != 128) return NM_AIR_CACHE_ERR_INVALID;
     put_bytes(file_buf, payload.data(), payload.size());
+    return NM_AIR_CACHE_STORED;
+}
+
+NmAirCacheStatus nm_air_cache_serialize_buffer(const NmAirCacheKey *key,
+                                               const NmAirCompiledShader *shader,
+                                               uint8_t **out_buf,
+                                               size_t *out_len) {
+    if (!out_buf || !out_len) return NM_AIR_CACHE_ERR_INVALID;
+    *out_buf = nullptr;
+    *out_len = 0;
+    std::vector<uint8_t> buf;
+    const NmAirCacheStatus st = encode_cache_blob(key, shader, /*compute_sha256=*/false, buf);
+    if (st != NM_AIR_CACHE_STORED || buf.empty()) return st;
+    auto *mem = static_cast<uint8_t *>(std::malloc(buf.size()));
+    if (!mem) return NM_AIR_CACHE_ERR_OOM;
+    std::memcpy(mem, buf.data(), buf.size());
+    *out_buf = mem;
+    *out_len = buf.size();
+    return NM_AIR_CACHE_STORED;
+}
+
+void nm_air_cache_free_buffer(uint8_t *buf) {
+    std::free(buf);
+}
+
+NmAirCacheStatus nm_air_cache_store_ex(const char *cache_dir,
+                                       const NmAirCacheKey *key,
+                                       int metal_sandbox_naming,
+                                       const NmAirCompiledShader *shader) {
+    if (!cache_dir || !cache_dir[0] || !valid_hex_key(key) || !shader ||
+        !shader->ir3_bytes || shader->ir3_byte_count == 0) {
+        return NM_AIR_CACHE_ERR_INVALID;
+    }
+    std::vector<uint8_t> file_buf;
+    const NmAirCacheStatus enc_st = encode_cache_blob(key, shader, /*compute_sha256=*/true, file_buf);
+    if (enc_st != NM_AIR_CACHE_STORED) return enc_st;
 
     const bool metal_sandbox = (metal_sandbox_naming != 0);
     const std::string sub = cache_subdir_path(cache_dir, *key, metal_sandbox);
@@ -1019,7 +1056,8 @@ static NmAirCacheStatus decode_cache_blob(const uint8_t *raw_data,
                                           size_t raw_size,
                                           uint32_t chip_id,
                                           const NmAirCacheKey *key,
-                                          NmAirCompiledShader *out_shader) {
+                                          NmAirCompiledShader *out_shader,
+                                          bool verify_sha256 = true) {
     if (!raw_data || raw_size < 128 || raw_size > kMaxCacheFileBytes) {
         return NM_AIR_CACHE_ERR_CORRUPT;
     }
@@ -1046,11 +1084,13 @@ static NmAirCacheStatus decode_cache_blob(const uint8_t *raw_data,
         return NM_AIR_CACHE_ERR_CORRUPT;
     }
 
-    uint8_t calc_sha[32]{};
-    if (!nm::air::sha256_bytes_two_part(raw_data, 96, raw_data + 128, payload_bytes, calc_sha)) {
-        return NM_AIR_CACHE_ERR_IO;
+    if (verify_sha256) {
+        uint8_t calc_sha[32]{};
+        if (!nm::air::sha256_bytes_two_part(raw_data, 96, raw_data + 128, payload_bytes, calc_sha)) {
+            return NM_AIR_CACHE_ERR_IO;
+        }
+        if (std::memcmp(calc_sha, file_sha, 32) != 0) return NM_AIR_CACHE_ERR_CORRUPT;
     }
-    if (std::memcmp(calc_sha, file_sha, 32) != 0) return NM_AIR_CACHE_ERR_CORRUPT;
 
     const std::string expected_rev = nm_air_compiler_revision_for_chip(chip_id);
     std::string file_rev(rev_len, '\0');
@@ -1169,6 +1209,19 @@ static NmAirCacheStatus decode_cache_blob(const uint8_t *raw_data,
 
     if (rd.pos != raw_size) return fail_load(NM_AIR_CACHE_ERR_CORRUPT);
     return NM_AIR_CACHE_HIT;
+}
+
+NmAirCacheStatus nm_air_cache_deserialize_buffer(const uint8_t *buf,
+                                                 size_t len,
+                                                 uint32_t chip_id,
+                                                 const NmAirCacheKey *key,
+                                                 int verify_sha256,
+                                                 NmAirCompiledShader *out_shader) {
+    if (!buf || len < 128 || !key || !out_shader) {
+        return NM_AIR_CACHE_ERR_INVALID;
+    }
+    std::memset(out_shader, 0, sizeof(*out_shader));
+    return decode_cache_blob(buf, len, chip_id, key, out_shader, verify_sha256 != 0);
 }
 
 NmAirCacheStatus nm_air_cache_load_ex(const char *cache_dir,

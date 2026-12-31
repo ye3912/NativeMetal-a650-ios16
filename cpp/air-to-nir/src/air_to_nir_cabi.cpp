@@ -349,50 +349,50 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
         std::free(ctx);
         return NM_AIR_ERR_IR3_COMPILE_FAILED;
     }
-    ctx->ir3_safe = ir3_compiler_create(nullptr, &ctx->dev_id, &ctx->dev_info, &opts);
-    if (!ctx->ir3_safe) {
-        ir3_compiler_destroy(ctx->ir3);
-        std::free(ctx);
-        return NM_AIR_ERR_IR3_COMPILE_FAILED;
+    const bool need_gen7_safe = (ctx->ir3->gen >= 7);
+    if (need_gen7_safe) {
+        ctx->ir3_safe = ir3_compiler_create(nullptr, &ctx->dev_id, &ctx->dev_info, &opts);
+        if (!ctx->ir3_safe) {
+            ir3_compiler_destroy(ctx->ir3);
+            std::free(ctx);
+            return NM_AIR_ERR_IR3_COMPILE_FAILED;
+        }
     }
     if (ctx->dev_info_gfx.props.load_shader_consts_via_preamble) {
         ctx->ir3_gfx = ir3_compiler_create(nullptr, &ctx->dev_id, &ctx->dev_info_gfx, &opts);
-        ctx->ir3_gfx_safe = ir3_compiler_create(nullptr, &ctx->dev_id, &ctx->dev_info_gfx, &opts);
-        if (!ctx->ir3_gfx || !ctx->ir3_gfx_safe) {
+        if (need_gen7_safe) {
+            ctx->ir3_gfx_safe = ir3_compiler_create(nullptr, &ctx->dev_id, &ctx->dev_info_gfx, &opts);
+        }
+        if (!ctx->ir3_gfx || (need_gen7_safe && !ctx->ir3_gfx_safe)) {
             if (ctx->ir3_gfx_safe) ir3_compiler_destroy(ctx->ir3_gfx_safe);
             if (ctx->ir3_gfx) ir3_compiler_destroy(ctx->ir3_gfx);
-            ir3_compiler_destroy(ctx->ir3_safe);
+            if (ctx->ir3_safe) ir3_compiler_destroy(ctx->ir3_safe);
             ir3_compiler_destroy(ctx->ir3);
             std::free(ctx);
             return NM_AIR_ERR_IR3_COMPILE_FAILED;
         }
     }
     ctx->ir3_nosalu = ir3_compiler_create(nullptr, &ctx->dev_id, &ctx->dev_info_nosalu, &opts);
-    ctx->ir3_nosalu_safe = ir3_compiler_create(nullptr, &ctx->dev_id, &ctx->dev_info_nosalu, &opts);
-    if (!ctx->ir3_nosalu || !ctx->ir3_nosalu_safe) {
+    if (need_gen7_safe) {
+        ctx->ir3_nosalu_safe = ir3_compiler_create(nullptr, &ctx->dev_id, &ctx->dev_info_nosalu, &opts);
+    }
+    if (!ctx->ir3_nosalu || (need_gen7_safe && !ctx->ir3_nosalu_safe)) {
         if (ctx->ir3_nosalu_safe) ir3_compiler_destroy(ctx->ir3_nosalu_safe);
         if (ctx->ir3_nosalu) ir3_compiler_destroy(ctx->ir3_nosalu);
         if (ctx->ir3_gfx_safe) ir3_compiler_destroy(ctx->ir3_gfx_safe);
         if (ctx->ir3_gfx) ir3_compiler_destroy(ctx->ir3_gfx);
-        ir3_compiler_destroy(ctx->ir3_safe);
+        if (ctx->ir3_safe) ir3_compiler_destroy(ctx->ir3_safe);
         ir3_compiler_destroy(ctx->ir3);
         std::free(ctx);
         return NM_AIR_ERR_IR3_COMPILE_FAILED;
     }
     if (opts.storage_16bit && !ctx->dev_info.props.has_isam_v) {
-        // Adreno 650v2 (a6xx_gen3): storage_16bit=true, has_isam_v=false.
-        // NativeMetal packs a single FMT6_16_UINT descriptor per SSBO (matching A740/A750).
-        // Without isam.v, plain isam.1d (u32)(x) fetches one 16-bit half-word at byte idx*2
-        // zero-extended to u32 instead of a 32-bit dword at idx*4 (Mesa tu_descriptor_set.cc:94-174
-        // & tu_shader.cc:1859). Disabling has_isam_ssbo routes SSBO loads through vectorized
-        // ldib.b.untyped.1d.{u16,u32}.{1..4}, which reads full 16/32-bit elements cleanly
-        // from the single FMT6_16_UINT descriptor (and eliminates 4x scalarization).
         ctx->ir3->has_isam_ssbo = false;
-        ctx->ir3_safe->has_isam_ssbo = false;
+        if (ctx->ir3_safe) ctx->ir3_safe->has_isam_ssbo = false;
         if (ctx->ir3_gfx) ctx->ir3_gfx->has_isam_ssbo = false;
         if (ctx->ir3_gfx_safe) ctx->ir3_gfx_safe->has_isam_ssbo = false;
         ctx->ir3_nosalu->has_isam_ssbo = false;
-        ctx->ir3_nosalu_safe->has_isam_ssbo = false;
+        if (ctx->ir3_nosalu_safe) ctx->ir3_nosalu_safe->has_isam_ssbo = false;
     }
     if (ctx->ir3->gen >= 7) {
         // Adreno 750 (0x43051401) selective hardware hazard workaround:
@@ -430,7 +430,7 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
         const char *en_pred = std::getenv("NM_AIR_ENABLE_PREDICATION");
         if (!en_pred || en_pred[0] == '\0' || en_pred[0] == '0') {
             ctx->ir3->has_predication = false;
-            ctx->ir3_safe->has_predication = false;
+            if (ctx->ir3_safe) ctx->ir3_safe->has_predication = false;
             if (ctx->ir3_gfx) ctx->ir3_gfx->has_predication = false;
             if (ctx->ir3_gfx_safe) ctx->ir3_gfx_safe->has_predication = false;
             if (ctx->ir3_nosalu) ctx->ir3_nosalu->has_predication = false;
@@ -446,7 +446,7 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
             c->max_const_frag = 384;
         };
         apply_gfx_const_partition(ctx->ir3);
-        apply_gfx_const_partition(ctx->ir3_safe);
+        if (ctx->ir3_safe) apply_gfx_const_partition(ctx->ir3_safe);
         apply_gfx_const_partition(ctx->ir3_gfx);
         apply_gfx_const_partition(ctx->ir3_gfx_safe);
     }
@@ -812,6 +812,12 @@ NmAirStatus nm_air_metallib_list_functions(const uint8_t *metallib_bytes,
         arr[i].lang_minor = f.lang_minor;
         arr[i].bitcode_size = f.bitcode_size;
         std::memcpy(arr[i].sha256, f.sha256, 32);
+        arr[i].bitcode_offset =
+            (f.has_bitcode && f.bitcode_ptr && f.bitcode_size > 0 &&
+             f.bitcode_ptr >= metallib_bytes &&
+             static_cast<size_t>(f.bitcode_ptr - metallib_bytes) + f.bitcode_size <= metallib_size)
+                ? static_cast<uint64_t>(f.bitcode_ptr - metallib_bytes)
+                : 0ULL;
     }
 
     *out_funcs = arr;

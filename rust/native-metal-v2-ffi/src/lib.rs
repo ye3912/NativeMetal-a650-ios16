@@ -21487,3 +21487,121 @@ fn nm_prof_ctrs_geom() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| matches!(std::env::var("NATIVE_METAL_PROFILE_CTRS").as_deref(), Ok("3")))
 }
+
+
+// ============================================================================
+// Unified Lock-Free MMAP Persistent Shader & PSO Artifact Store (r512)
+// ============================================================================
+
+#[repr(C)]
+pub struct NmShaderStoreHandle {
+    inner: nm_shader_store::ShaderStore,
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nm_shader_store_open(
+    dir_utf8: *const core::ffi::c_char,
+    rev_hash: u64,
+) -> *mut NmShaderStoreHandle {
+    if dir_utf8.is_null() {
+        return core::ptr::null_mut();
+    }
+    let cstr = unsafe { std::ffi::CStr::from_ptr(dir_utf8) };
+    let Ok(dir_str) = cstr.to_str() else {
+        return core::ptr::null_mut();
+    };
+    if dir_str.is_empty() {
+        return core::ptr::null_mut();
+    }
+    let Some(store) = nm_shader_store::ShaderStore::open(std::path::Path::new(dir_str), rev_hash) else {
+        return core::ptr::null_mut();
+    };
+    Box::into_raw(Box::new(NmShaderStoreHandle { inner: store }))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nm_shader_store_close(store: *mut NmShaderStoreHandle) {
+    if !store.is_null() {
+        unsafe { drop(Box::from_raw(store)) };
+    }
+}
+
+/// Returns 1 on hit (writes heap buffer + length; free via nm_shader_store_free_buf), 0 on miss, -1 on invalid args.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nm_shader_store_get(
+    store: *const NmShaderStoreHandle,
+    ns: u8,
+    chip_id: u32,
+    key32: *const u8,
+    out_buf: *mut *mut u8,
+    out_len: *mut usize,
+) -> i32 {
+    if store.is_null() || key32.is_null() || out_buf.is_null() || out_len.is_null() {
+        return -1;
+    }
+    unsafe {
+        *out_buf = core::ptr::null_mut();
+        *out_len = 0;
+    }
+    let mut k = [0u8; 32];
+    unsafe { core::ptr::copy_nonoverlapping(key32, k.as_mut_ptr(), 32) };
+    let handle = unsafe { &*store };
+    let Some(vec) = handle.inner.get(ns, chip_id, &k) else {
+        return 0;
+    };
+    let mut boxed = vec.into_boxed_slice();
+    let len = boxed.len();
+    let ptr = boxed.as_mut_ptr();
+    core::mem::forget(boxed);
+    unsafe {
+        *out_buf = ptr;
+        *out_len = len;
+    }
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nm_shader_store_free_buf(buf: *mut u8, len: usize) {
+    if !buf.is_null() && len > 0 {
+        let slice = core::ptr::slice_from_raw_parts_mut(buf, len);
+        unsafe { drop(Box::from_raw(slice)) };
+    }
+}
+
+/// Returns 1 on stored/already-present, 0 on not stored, -1 on invalid args.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nm_shader_store_put(
+    store: *const NmShaderStoreHandle,
+    ns: u8,
+    chip_id: u32,
+    key32: *const u8,
+    data: *const u8,
+    len: usize,
+) -> i32 {
+    if store.is_null() || key32.is_null() || data.is_null() || len == 0 {
+        return -1;
+    }
+    let mut k = [0u8; 32];
+    unsafe { core::ptr::copy_nonoverlapping(key32, k.as_mut_ptr(), 32) };
+    let slice = unsafe { core::slice::from_raw_parts(data, len) };
+    let handle = unsafe { &*store };
+    if handle.inner.put(ns, chip_id, &k, slice) { 1 } else { 0 }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nm_shader_store_get_stats(
+    store: *const NmShaderStoreHandle,
+    out_hits: *mut u64,
+    out_misses: *mut u64,
+    out_puts: *mut u64,
+) {
+    if store.is_null() {
+        return;
+    }
+    let (h, m, p) = unsafe { (&*store).inner.stats() };
+    unsafe {
+        if !out_hits.is_null() { *out_hits = h; }
+        if !out_misses.is_null() { *out_misses = m; }
+        if !out_puts.is_null() { *out_puts = p; }
+    }
+}
