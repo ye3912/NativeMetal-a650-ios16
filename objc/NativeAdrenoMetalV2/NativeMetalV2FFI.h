@@ -181,6 +181,10 @@ int32_t nm_v2_resource_unpair_ubwc_anchor(NmV2Device *dev,
                                           uint64_t ios_id, uint32_t ios_gen,
                                           uint16_t ios_kind, uint16_t ios_flags);
 int32_t nm_v2_unpair_ubwc_anchor_address(NmV2Device *dev, uint64_t address);
+int32_t nm_v2_resource_note_surface_fence(NmV2Device *dev, uint64_t token_id,
+                                          uint32_t token_generation,
+                                          uint16_t token_kind, uint16_t token_flags,
+                                          uint64_t fence);
 int32_t nm_v2_resource_mark_cpu_written(NmV2Device *dev, uint64_t token_id,
                                         uint32_t token_generation, uint16_t token_kind,
                                         uint16_t token_flags);

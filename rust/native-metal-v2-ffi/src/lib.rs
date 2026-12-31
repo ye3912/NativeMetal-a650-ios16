@@ -4561,6 +4561,37 @@ pub extern "C" fn nm_v2_resource_unpair_ubwc_anchor(
 
 /// Clear any kernel `gUbwcEntries[]` UBWC4 companion mapping for an anchor IOSurface address
 /// when no Metal root BO exists yet (1-page unmapped `BO_IMPORT` -> `SET_METADATA("UBW0")` -> `BO_FREE`).
+/// Record the exact GPU write fence for an imported scanout/companion IOSurface BO (`SFNC`).
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_resource_note_surface_fence(
+    dev: *mut NmV2Device,
+    token_id: u64,
+    token_generation: u32,
+    token_kind: u16,
+    token_flags: u16,
+    fence: u64,
+) -> i32 {
+    guard_ffi(|| {
+        if dev.is_null() || token_id == 0 || fence == 0 {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let d = unsafe { &*dev };
+        let Ok(mut g) = d.inner.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        let tok = NmResourceToken {
+            id: token_id,
+            generation: token_generation,
+            kind: token_kind,
+            flags: token_flags,
+        };
+        match g.backend.note_surface_fence(tok, fence) {
+            Ok(()) => NM_V2_OK,
+            Err(e) => map_ubwc_metadata_err(&e),
+        }
+    })
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn nm_v2_unpair_ubwc_anchor_address(
     dev: *mut NmV2Device,

@@ -9873,6 +9873,14 @@ nmv2_ios_root_unlocked:
     auto used = [&](uint64_t tok) {
         return nRoots > 128 || std::binary_search(usedRoots, usedRoots + nRoots, tok);
     };
+    static BOOL sIsBackboardd = NO;
+    static dispatch_once_t bbOnce;
+    dispatch_once(&bbOnce, ^{
+        const char *prog = getprogname();
+        sIsBackboardd = (prog != nullptr && strcmp(prog, "backboardd") == 0);
+    });
+    NmV2ResourceInfo fenceRoots[16];
+    uint32_t fenceRootCount = 0u;
     NmV2ImportSeed stackSeeds[128];
     uint32_t stackCount = 0u;
     std::vector<NmV2ImportSeed> heapSeeds;
@@ -9882,7 +9890,14 @@ nmv2_ios_root_unlocked:
         if (r->_state != NMV2IoSurfaceRootStateActive && r->_state != NMV2IoSurfaceRootStateIdle) {
             continue;
         }
-        if (!used(r->_res.token_id) || r->_cpuMappedDirectly.load(std::memory_order_acquire)) {
+        if (!used(r->_res.token_id)) {
+            continue;
+        }
+        if (fenceRootCount < 16u && (r->_gpuAccessMask & 2u) != 0u &&
+            (sIsBackboardd || r->_ubwcAnchorSurface != nullptr)) {
+            fenceRoots[fenceRootCount++] = r->_res;
+        }
+        if (r->_cpuMappedDirectly.load(std::memory_order_acquire)) {
             continue;
         }
         NmV2ImportSeed entry{};
@@ -9937,6 +9952,14 @@ nmv2_ios_root_unlocked:
         gNmCpuProf.commitFfiNs.fetch_add(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - tFfi0, std::memory_order_relaxed);
     }
     if (crc == NM_V2_OK) {
+        if (fenceRootCount > 0u && outFence && *outFence != 0ULL) {
+            const uint64_t sf = *outFence;
+            for (uint32_t fi = 0u; fi < fenceRootCount; ++fi) {
+                const NmV2ResourceInfo &fr = fenceRoots[fi];
+                (void)nm_v2_resource_note_surface_fence(
+                    _dev, fr.token_id, fr.token_generation, fr.token_kind, fr.token_flags, sf);
+            }
+        }
         logPassEmitPeriodic();
         const uint64_t nowNs = nm_v2_uptime_ns();
         const uint64_t deadlineNs = (nowNs <= UINT64_MAX - 3000ULL * 1000ULL * 1000ULL)

@@ -2831,6 +2831,37 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             .map(|_| ())
     }
 
+    /// Record the exact GPU write fence for an imported scanout/companion IOSurface BO via
+    /// 12-byte ASCII `"SFNC"` + LE u64 fence `SET_METADATA`, so DPU waits on this surface's
+    /// true write fence instead of a global latest fence + fixed `late_us` heuristic.
+    pub fn note_surface_fence(
+        &mut self,
+        surf_tok: NmResourceToken,
+        fence: u64,
+    ) -> Result<(), XnuAdrenoError> {
+        if fence == 0 {
+            return Ok(());
+        }
+        let ios_handle = self
+            .bos
+            .get(&surf_tok.id)
+            .filter(|b| b.token == surf_tok && b.is_imported)
+            .map(|b| b.handle)
+            .ok_or(XnuAdrenoError::InvalidBoHandle)?;
+        let mut text = [0u8; NATIVE_ADRENO_ABI_METADATA_BYTES];
+        text[..4].copy_from_slice(b"SFNC");
+        text[4..12].copy_from_slice(&fence.to_le_bytes());
+        let meta_req = NativeAdrenoAbiMetadata {
+            handle: ios_handle,
+            bytes: 12,
+            reserved: 0,
+            text,
+        };
+        self.transport
+            .call_tunnel(method::SET_METADATA, as_bytes(&meta_req), &mut [])
+            .map(|_| ())
+    }
+
     fn send_scanout_link(
         &mut self,
         ios_handle: u64,
