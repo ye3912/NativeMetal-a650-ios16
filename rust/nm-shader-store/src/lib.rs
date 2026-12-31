@@ -248,18 +248,40 @@ fn compute_record_crc(ns: u8, chip_id: u32, data_len: u32, key32: &[u8; 32], pay
     crc32c_update(c, payload)
 }
 
-pub struct ShaderStore {
-    _dir: PathBuf,
-    rev_hash: u64,
-    writable: bool,
+struct StoreInner {
     idx_file: File,
     dat_file: File,
     idx_map: MmapRegion,
-    dat_map: RwLock<Option<Arc<MmapRegion>>>,
+    dat_map: Option<Arc<MmapRegion>>,
+}
+
+impl StoreInner {
+    #[inline]
+    fn header(&self) -> &IdxHeader {
+        unsafe { &*(self.idx_map.ptr as *const IdxHeader) }
+    }
+
+    #[inline]
+    fn slot(&self, idx: usize) -> &IdxSlot {
+        debug_assert!(idx >= 1 && idx < TOTAL_IDX_SLOTS);
+        unsafe { &*(self.idx_map.ptr.add(idx * 64) as *const IdxSlot) }
+    }
+}
+
+pub struct ShaderStore {
+    dir: PathBuf,
+    rev_hash: u64,
+    writable: bool,
+    lock_file: Option<File>,
+    inner: RwLock<StoreInner>,
     write_mu: Mutex<()>,
+    max_used_slots: u32,
+    max_dat_bytes: u64,
     hits: AtomicU64,
     misses: AtomicU64,
     puts: AtomicU64,
+    full_drops: AtomicU64,
+    rotations: AtomicU64,
 }
 
 impl ShaderStore {
@@ -349,155 +371,193 @@ impl ShaderStore {
         };
 
         Some(Self {
-            _dir: dir.to_path_buf(),
+            dir: dir.to_path_buf(),
             rev_hash,
             writable,
-            idx_file,
-            dat_file,
-            idx_map,
-            dat_map: RwLock::new(dat_map),
+            lock_file,
+            inner: RwLock::new(StoreInner {
+                idx_file,
+                dat_file,
+                idx_map,
+                dat_map,
+            }),
             write_mu: Mutex::new(()),
+            max_used_slots: MAX_USED_SLOTS,
+            max_dat_bytes: MAX_DAT_FILE_BYTES,
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             puts: AtomicU64::new(0),
+            full_drops: AtomicU64::new(0),
+            rotations: AtomicU64::new(0),
         })
     }
 
-    #[inline]
-    fn header(&self) -> &IdxHeader {
-        unsafe { &*(self.idx_map.ptr as *const IdxHeader) }
+    fn recreate_fresh_inner(&self) -> Option<StoreInner> {
+        // F7: Unlink & recreate fresh inodes under FlockGuard(functions2.data), matching rev_hash
+        // mismatch semantics so any live process still mapping old inodes never SIGBUSes.
+        let idx_path = self.dir.join("functions0.data");
+        let dat_path = self.dir.join("functions1.data");
+        let _ = fs::remove_file(&idx_path);
+        let _ = fs::remove_file(&dat_path);
+
+        let new_idx = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&idx_path).ok()?;
+        new_idx.set_len(IDX_FILE_BYTES as u64).ok()?;
+
+        let new_dat = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&dat_path).ok()?;
+        let mut dat_hdr = [0u8; 64];
+        dat_hdr[0..4].copy_from_slice(&DAT_MAGIC);
+        dat_hdr[4..8].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
+        dat_hdr[8..16].copy_from_slice(&self.rev_hash.to_le_bytes());
+        new_dat.write_at(&dat_hdr, 0).ok()?;
+
+        let mut idx_hdr = [0u8; 64];
+        idx_hdr[0..8].copy_from_slice(&IDX_MAGIC);
+        idx_hdr[8..12].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
+        idx_hdr[12..16].copy_from_slice(&(HASH_SLOTS as u32).to_le_bytes());
+        idx_hdr[16..24].copy_from_slice(&self.rev_hash.to_le_bytes());
+        idx_hdr[24..32].copy_from_slice(&(DAT_HEADER_BYTES as u64).to_le_bytes());
+        new_idx.write_at(&idx_hdr, 0).ok()?;
+
+        let idx_map = MmapRegion::map_file(new_idx.as_raw_fd(), IDX_FILE_BYTES, true)?;
+        Some(StoreInner {
+            idx_file: new_idx,
+            dat_file: new_dat,
+            idx_map,
+            dat_map: None,
+        })
     }
 
-    #[inline]
-    fn slot(&self, idx: usize) -> &IdxSlot {
-        debug_assert!(idx >= 1 && idx < TOTAL_IDX_SLOTS);
-        unsafe { &*(self.idx_map.ptr.add(idx * 64) as *const IdxSlot) }
-    }
-
-    fn ensure_dat_mapped(&self, min_end: usize) -> Option<Arc<MmapRegion>> {
-        if let Ok(guard) = self.dat_map.read() {
-            if let Some(ref reg) = *guard {
+    fn ensure_dat_mapped(&self, min_end: usize) -> Option<(Arc<MmapRegion>, usize)> {
+        if let Ok(guard) = self.inner.read() {
+            if let Some(ref reg) = guard.dat_map {
                 if reg.len >= min_end {
-                    return Some(Arc::clone(reg));
+                    return Some((Arc::clone(reg), reg.len));
                 }
             }
         }
-        // Slow path: another writer appended beyond our current mapping; remap up to current file size.
-        let mut guard = self.dat_map.write().ok()?;
-        if let Some(ref reg) = *guard {
+        let mut guard = self.inner.write().ok()?;
+        if let Some(ref reg) = guard.dat_map {
             if reg.len >= min_end {
-                return Some(Arc::clone(reg));
+                return Some((Arc::clone(reg), reg.len));
             }
         }
-        let file_len = self.dat_file.metadata().ok()?.len() as usize;
+        let file_len = guard.dat_file.metadata().ok()?.len() as usize;
         if file_len < min_end {
             return None;
         }
-        let new_reg = Arc::new(MmapRegion::map_file(self.dat_file.as_raw_fd(), file_len, false)?);
-        *guard = Some(Arc::clone(&new_reg));
-        Some(new_reg)
+        let new_reg = Arc::new(MmapRegion::map_file(guard.dat_file.as_raw_fd(), file_len, false)?);
+        let len = new_reg.len;
+        guard.dat_map = Some(Arc::clone(&new_reg));
+        Some((new_reg, len))
     }
 
     /// Lock-free (zero-syscall on warm mmap) lookup.
     pub fn get(&self, ns: u8, chip_id: u32, key32: &[u8; 32]) -> Option<Vec<u8>> {
-        let hdr = self.header();
-        if hdr.magic != IDX_MAGIC || hdr.rev_hash != self.rev_hash {
-            self.misses.fetch_add(1, Ordering::Relaxed);
-            return None;
-        }
         let (k_lo, k_hi, k_tail) = key_parts(ns, chip_id, key32);
         let start = slot_index(ns, chip_id, k_lo, k_hi);
 
-        for step in 0..MAX_PROBE_LEN {
-            let idx = ((start - 1 + step) % HASH_SLOTS) + 1;
-            let slot = self.slot(idx);
-            let st = slot.state.load(Ordering::Acquire);
-            if st == SLOT_EMPTY {
+        let (offset, len, slot_crc, rec_end) = {
+            let guard = match self.inner.read() {
+                Ok(g) => g,
+                Err(_) => {
+                    self.misses.fetch_add(1, Ordering::Relaxed);
+                    return None;
+                }
+            };
+            let hdr = guard.header();
+            if hdr.magic != IDX_MAGIC || hdr.rev_hash != self.rev_hash {
+                self.misses.fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+            let mut found = None;
+            for step in 0..MAX_PROBE_LEN {
+                let idx = ((start - 1 + step) % HASH_SLOTS) + 1;
+                let slot = guard.slot(idx);
+                let st = slot.state.load(Ordering::Acquire);
+                if st == SLOT_EMPTY {
+                    break;
+                }
+                if st != SLOT_READY {
+                    continue;
+                }
+                if slot.ns != ns || slot.chip_id != chip_id ||
+                   slot.key_lo != k_lo || slot.key_hi != k_hi || slot.key_tail_xor != k_tail {
+                    continue;
+                }
+                let offset = slot.data_offset;
+                let len = slot.data_len as usize;
+                let slot_crc = slot.crc32c;
+                if len == 0 || len > MAX_RECORD_PAYLOAD || offset < DAT_HEADER_BYTES as u64 {
+                    continue;
+                }
+                let rec_end_u64 = match offset.checked_add(64u64).and_then(|v| v.checked_add(len as u64)) {
+                    Some(v) => v,
+                    None => continue,
+                };
+                if rec_end_u64 > hdr.dat_tail.load(Ordering::Acquire) {
+                    continue;
+                }
+                found = Some((offset, len, slot_crc, rec_end_u64 as usize));
                 break;
             }
-            if st != SLOT_READY {
-                continue;
-            }
-            if slot.ns != ns || slot.chip_id != chip_id ||
-               slot.key_lo != k_lo || slot.key_hi != k_hi || slot.key_tail_xor != k_tail {
-                continue;
-            }
-            let offset = slot.data_offset;
-            let len = slot.data_len as usize;
-            let slot_crc = slot.crc32c;
-            if len == 0 || len > MAX_RECORD_PAYLOAD || offset < DAT_HEADER_BYTES as u64 {
-                continue;
-            }
-            let rec_end_u64 = match offset.checked_add(64u64).and_then(|v| v.checked_add(len as u64)) {
+            match found {
                 Some(v) => v,
-                None => continue,
-            };
-            if rec_end_u64 > hdr.dat_tail.load(Ordering::Acquire) {
-                continue;
+                None => {
+                    self.misses.fetch_add(1, Ordering::Relaxed);
+                    return None;
+                }
             }
-            let rec_end = rec_end_u64 as usize;
-            let reg = match self.ensure_dat_mapped(rec_end) {
-                Some(r) => r,
-                None => continue,
-            };
-            let bytes = reg.as_slice();
-            let off = offset as usize;
-            if off + 64 + len > bytes.len() {
-                continue;
-            }
-            let rec_hdr = &bytes[off..off + 64];
-            if rec_hdr[0..4] != DAT_MAGIC || rec_hdr[4] != ns {
-                continue;
-            }
-            let rec_chip = u32::from_le_bytes(rec_hdr[8..12].try_into().unwrap());
-            let rec_len = u32::from_le_bytes(rec_hdr[12..16].try_into().unwrap()) as usize;
-            let rec_crc = u32::from_le_bytes(rec_hdr[16..20].try_into().unwrap());
-            if rec_chip != chip_id || rec_len != len || rec_crc != slot_crc {
-                continue;
-            }
-            if &rec_hdr[24..56] != key32 {
-                continue;
-            }
-            let payload = &bytes[off + 64..off + 64 + len];
-            if compute_record_crc(ns, chip_id, len as u32, key32, payload) != slot_crc {
-                continue;
-            }
-            self.hits.fetch_add(1, Ordering::Relaxed);
-            return Some(payload.to_vec());
-        }
+        };
 
-        self.misses.fetch_add(1, Ordering::Relaxed);
-        None
+        let (dat, _dat_len) = match self.ensure_dat_mapped(rec_end) {
+            Some(m) => m,
+            None => {
+                self.misses.fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+        };
+        let bytes = dat.as_slice();
+        let off = offset as usize;
+        if off + 64 + len > bytes.len() {
+            self.misses.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        if &bytes[off..off + 4] != &DAT_MAGIC || bytes[off + 4] != ns {
+            self.misses.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        let r_chip = u32::from_le_bytes(bytes[off + 8..off + 12].try_into().unwrap());
+        let r_len = u32::from_le_bytes(bytes[off + 12..off + 16].try_into().unwrap());
+        let r_crc = u32::from_le_bytes(bytes[off + 16..off + 20].try_into().unwrap());
+        if r_chip != chip_id || r_len as usize != len || r_crc != slot_crc {
+            self.misses.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        if &bytes[off + 24..off + 56] != key32 {
+            self.misses.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        let payload = &bytes[off + 64..off + 64 + len];
+        if compute_record_crc(ns, chip_id, len as u32, key32, payload) != slot_crc {
+            self.misses.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        self.hits.fetch_add(1, Ordering::Relaxed);
+        Some(payload.to_vec())
     }
 
-    /// Crash-safe, multi-process-safe append & publish.
-    pub fn put(&self, ns: u8, chip_id: u32, key32: &[u8; 32], payload: &[u8]) -> bool {
-        if !self.writable || payload.is_empty() || payload.len() > MAX_RECORD_PAYLOAD {
-            return false;
-        }
-        let _inproc = match self.write_mu.lock() {
-            Ok(g) => g,
-            Err(_) => return false,
-        };
-        let _guard = match FlockGuard::lock(self.idx_file.as_raw_fd()) {
-            Some(g) => g,
-            None => return false,
-        };
-        let hdr = self.header();
+    fn try_put_locked(&self, inner: &StoreInner, ns: u8, chip_id: u32, key32: &[u8; 32], payload: &[u8]) -> Result<bool, ()> {
+        let hdr = inner.header();
         if hdr.magic != IDX_MAGIC || hdr.rev_hash != self.rev_hash {
-            return false;
+            return Err(());
         }
-        if hdr.used_slots.load(Ordering::Acquire) >= MAX_USED_SLOTS {
-            return false;
-        }
-
         let (k_lo, k_hi, k_tail) = key_parts(ns, chip_id, key32);
         let start = slot_index(ns, chip_id, k_lo, k_hi);
 
         let mut target_idx = 0usize;
         for step in 0..MAX_PROBE_LEN {
             let idx = ((start - 1 + step) % HASH_SLOTS) + 1;
-            let slot = self.slot(idx);
+            let slot = inner.slot(idx);
             let st = slot.state.load(Ordering::Acquire);
             if st == SLOT_EMPTY {
                 target_idx = idx;
@@ -506,19 +566,18 @@ impl ShaderStore {
             if st == SLOT_READY &&
                slot.ns == ns && slot.chip_id == chip_id &&
                slot.key_lo == k_lo && slot.key_hi == k_hi && slot.key_tail_xor == k_tail {
-                // Already present (check full key32 in dat if possible; treat 192-bit match as duplicate).
-                return true;
+                return Ok(true);
             }
         }
-        if target_idx == 0 {
-            return false;
+        if hdr.used_slots.load(Ordering::Acquire) >= self.max_used_slots || target_idx == 0 {
+            return Err(());
         }
 
         let cur_tail = align_up_8(hdr.dat_tail.load(Ordering::Acquire).max(DAT_HEADER_BYTES as u64));
         let rec_bytes = 64u64 + payload.len() as u64;
         let new_tail = align_up_8(cur_tail.saturating_add(rec_bytes));
-        if new_tail > MAX_DAT_FILE_BYTES {
-            return false;
+        if new_tail > self.max_dat_bytes {
+            return Err(());
         }
 
         let crc = compute_record_crc(ns, chip_id, payload.len() as u32, key32, payload);
@@ -530,22 +589,21 @@ impl ShaderStore {
         rec_hdr[16..20].copy_from_slice(&crc.to_le_bytes());
         rec_hdr[24..56].copy_from_slice(key32);
 
-        if write_all_at(&self.dat_file, &rec_hdr, cur_tail).is_err() {
-            return false;
+        if write_all_at(&inner.dat_file, &rec_hdr, cur_tail).is_err() {
+            return Ok(false);
         }
-        if write_all_at(&self.dat_file, payload, cur_tail + 64).is_err() {
-            return false;
+        if write_all_at(&inner.dat_file, payload, cur_tail + 64).is_err() {
+            return Ok(false);
         }
         let pad_len = (new_tail - (cur_tail + rec_bytes)) as usize;
         if pad_len > 0 {
             let zeros = [0u8; 8];
-            let _ = write_all_at(&self.dat_file, &zeros[..pad_len], cur_tail + rec_bytes);
+            let _ = write_all_at(&inner.dat_file, &zeros[..pad_len], cur_tail + rec_bytes);
         }
 
-        // Publish dat_tail before slot READY so any reader seeing READY also sees valid dat_tail.
         hdr.dat_tail.store(new_tail, Ordering::Release);
 
-        let slot = self.slot(target_idx);
+        let slot = inner.slot(target_idx);
         unsafe {
             let s_mut = (slot as *const IdxSlot) as *mut IdxSlot;
             (*s_mut).ns = ns;
@@ -560,7 +618,62 @@ impl ShaderStore {
         slot.state.store(SLOT_READY, Ordering::Release);
         hdr.used_slots.fetch_add(1, Ordering::Relaxed);
         self.puts.fetch_add(1, Ordering::Relaxed);
-        true
+        Ok(true)
+    }
+
+    /// Crash-safe, multi-process-safe append & publish with full-store inode rotation (F7).
+    pub fn put(&self, ns: u8, chip_id: u32, key32: &[u8; 32], payload: &[u8]) -> bool {
+        if !self.writable || payload.is_empty() || payload.len() > MAX_RECORD_PAYLOAD {
+            return false;
+        }
+        let _inproc = match self.write_mu.lock() {
+            Ok(g) => g,
+            Err(_) => return false,
+        };
+        let _guard = match self.lock_file.as_ref().and_then(|f| FlockGuard::lock(f.as_raw_fd())) {
+            Some(g) => Some(g),
+            None => {
+                let inner_r = match self.inner.read() {
+                    Ok(g) => g,
+                    Err(_) => return false,
+                };
+                match FlockGuard::lock(inner_r.idx_file.as_raw_fd()) {
+                    Some(g) => Some(g),
+                    None => return false,
+                }
+            }
+        };
+        if let Ok(inner) = self.inner.read() {
+            match self.try_put_locked(&inner, ns, chip_id, key32, payload) {
+                Ok(ok) => return ok,
+                Err(()) => {}
+            }
+        } else {
+            return false;
+        }
+        // Full store (slot count, probe length, or dat cap) -> rotate via unlink + recreate inodes.
+        let fresh = match self.recreate_fresh_inner() {
+            Some(f) => f,
+            None => {
+                self.full_drops.fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+        };
+        let ok = match self.try_put_locked(&fresh, ns, chip_id, key32, payload) {
+            Ok(v) => v,
+            Err(()) => {
+                self.full_drops.fetch_add(1, Ordering::Relaxed);
+                false
+            }
+        };
+        if let Ok(mut w) = self.inner.write() {
+            *w = fresh;
+            self.rotations.fetch_add(1, Ordering::Relaxed);
+            ok
+        } else {
+            self.full_drops.fetch_add(1, Ordering::Relaxed);
+            false
+        }
     }
 
     pub fn stats(&self) -> (u64, u64, u64) {
@@ -569,6 +682,14 @@ impl ShaderStore {
             self.misses.load(Ordering::Relaxed),
             self.puts.load(Ordering::Relaxed),
         )
+    }
+
+    pub fn full_drops(&self) -> u64 {
+        self.full_drops.load(Ordering::Relaxed)
+    }
+
+    pub fn rotations(&self) -> u64 {
+        self.rotations.load(Ordering::Relaxed)
     }
 }
 
@@ -754,6 +875,50 @@ mod tests {
         let dt = t0.elapsed();
         let per_get_us = dt.as_secs_f64() * 1e6 / (10.0 * keys.len() as f64);
         println!("[nm-shader-store] 2560 x 4KB MMAP hits in {:.2} ms (avg {:.2} us/get)", dt.as_secs_f64() * 1e3, per_get_us);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_full_store_rotation_by_slots_and_bytes() {
+        let dir = temp_dir("rotate");
+        let rev = hash_rev_str(b"r521-rot");
+        let mut store = ShaderStore::open(&dir, rev).unwrap();
+        store.max_used_slots = 3;
+        store.max_dat_bytes = 64 + 3 * (64 + 256);
+
+        let k1 = make_key(1);
+        let k2 = make_key(2);
+        let k3 = make_key(3);
+        let k4 = make_key(4);
+        let p = vec![0x33u8; 128];
+        assert!(store.put(NS_AIR, 0x06050002, &k1, &p));
+        assert!(store.put(NS_AIR, 0x06050002, &k2, &p));
+        assert!(store.put(NS_AIR, 0x06050002, &k3, &p));
+        assert_eq!(store.rotations(), 0);
+        // 4th insert hits max_used_slots=3 -> rotates via unlink+recreate & succeeds!
+        assert!(store.put(NS_AIR, 0x06050002, &k4, &p));
+        assert_eq!(store.rotations(), 1);
+        assert_eq!(store.full_drops(), 0);
+        assert_eq!(store.get(NS_AIR, 0x06050002, &k4).unwrap(), p);
+        assert!(store.get(NS_AIR, 0x06050002, &k1).is_none());
+
+        // Trigger byte-cap rotation on a single oversized record (still <= max_dat_bytes - 128).
+        let big = vec![0x77u8; 256];
+        let k5 = make_key(5);
+        let k6 = make_key(6);
+        let k7 = make_key(7);
+        assert!(store.put(NS_PSO, 0x06050002, &k5, &big));
+        assert!(store.put(NS_PSO, 0x06050002, &k6, &big));
+        assert_eq!(store.rotations(), 1);
+        // k7 exceeds max_dat_bytes (256 + 320 + 320 + 320 = 1216 > 1024) while used_slots=2 < 3 -> rotates!
+        store.max_used_slots = 10;
+        assert!(store.put(NS_PSO, 0x06050002, &k7, &big));
+        assert_eq!(store.rotations(), 2);
+        assert_eq!(store.get(NS_PSO, 0x06050002, &k7).unwrap(), big);
+
+        // Reopen validates fresh inode header survived cleanly.
+        let store2 = ShaderStore::open(&dir, rev).unwrap();
+        assert_eq!(store2.get(NS_PSO, 0x06050002, &k7).unwrap(), big);
         let _ = fs::remove_dir_all(&dir);
     }
 }
