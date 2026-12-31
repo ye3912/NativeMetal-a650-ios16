@@ -862,7 +862,7 @@ impl DeviceInner {
         }
         let pending = core::mem::take(&mut self.pending_lrz_bo_frees);
         for tok in pending {
-            if self.backend.free_bo(tok).is_err() {
+            if self.backend.free_bo(tok).is_err() && self.backend.bo_descriptor(tok).is_some() {
                 self.pending_lrz_bo_frees.push(tok);
             }
         }
@@ -883,7 +883,7 @@ impl DeviceInner {
         }
         let pending = core::mem::take(&mut self.pending_vsc_bo_frees);
         for tok in pending {
-            if self.backend.free_bo(tok).is_err() {
+            if self.backend.free_bo(tok).is_err() && self.backend.bo_descriptor(tok).is_some() {
                 self.pending_vsc_bo_frees.push(tok);
             }
         }
@@ -917,7 +917,7 @@ impl DeviceInner {
                     for tok in lrz_pending {
                         if let Ok(prep) = self.backend.prepare_free_bo(tok) {
                             out.push((prep, false));
-                        } else {
+                        } else if self.backend.bo_descriptor(tok).is_some() {
                             self.pending_lrz_bo_frees.push(tok);
                         }
                     }
@@ -930,7 +930,7 @@ impl DeviceInner {
                     for tok in vsc_pending {
                         if let Ok(prep) = self.backend.prepare_free_bo(tok) {
                             out.push((prep, false));
-                        } else {
+                        } else if self.backend.bo_descriptor(tok).is_some() {
                             self.pending_vsc_bo_frees.push(tok);
                         }
                     }

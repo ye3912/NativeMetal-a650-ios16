@@ -95,7 +95,7 @@ pub mod submit_ring {
     pub const MEMORY_TYPE: u32 = 0x5249; // 'RI'
     pub const MAGIC: u32 = 0x5352_494E; // 'NRIS'
     pub const VERSION: u32 = 1;
-    pub const SLOTS: usize = 480;
+    pub const SLOTS: usize = 256;
     pub const MAX_IBS: usize = 4;
 }
 
@@ -392,6 +392,7 @@ pub struct NativeAdrenoSubmitSlot {
 pub struct NativeAdrenoSubmitRing {
     pub hdr: NativeAdrenoSubmitRingHdr,
     pub slots: [NativeAdrenoSubmitSlot; submit_ring::SLOTS],
+    pub tail_pad: [u8; 65536 - 4096 - submit_ring::SLOTS * 128],
 }
 
 #[repr(C)]

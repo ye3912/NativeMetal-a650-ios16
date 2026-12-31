@@ -226,7 +226,7 @@ impl SubmitRingHandle {
                 return SubmitRingAttempt::Fallback;
             }
         }
-        let slot_idx = (st.prod_idx as usize) % submit_ring::SLOTS;
+        let slot_idx = (st.prod_idx as usize) & (submit_ring::SLOTS - 1);
         let next_prod = st.prod_idx.wrapping_add(1);
         let mut slot = NativeAdrenoSubmitSlot {
             seq: next_prod,
@@ -266,7 +266,12 @@ impl SubmitRingHandle {
                     core::sync::atomic::AtomicU32::from_ptr(&mut (*ptr).hdr.cons_idx)
                         .load(core::sync::atomic::Ordering::Acquire)
                 };
-                SubmitRingAttempt::Submitted(Err(e))
+                if (next_prod.wrapping_sub(st.cons_cached) as i32) > 0 {
+                    st.disabled = true;
+                    SubmitRingAttempt::DisableRing
+                } else {
+                    SubmitRingAttempt::Submitted(Err(e))
+                }
             }
         }
     }
@@ -2661,20 +2666,30 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             (bo.handle, bo.cpu_token, bo.cpu_ptr, bo.iova, bo.size_bytes)
         };
         if let Some(tok) = cpu_token {
+            let mut ptr_cleared = cpu_ptr.is_none();
             if let Some(ptr) = cpu_ptr {
-                let _ = self.transport.unmap_cpu_view(tok, ptr);
+                if self.transport.unmap_cpu_view(tok, ptr).is_ok() {
+                    ptr_cleared = true;
+                    if let Some(bo) = self.bos.get_mut(&token.id) {
+                        bo.cpu_ptr = None;
+                    }
+                }
             }
             let unmap_req = NativeAdrenoAbiBoCpuUnmap {
                 handle,
                 token: tok,
                 reserved: 0,
             };
-            let _ = self
+            let unmap_res = self
                 .transport
                 .call_tunnel(method::BO_CPU_UNMAP, as_bytes(&unmap_req), &mut []);
-            if let Some(bo) = self.bos.get_mut(&token.id) {
-                bo.cpu_ptr = None;
-                bo.cpu_token = None;
+            if unmap_res.is_ok() && ptr_cleared {
+                if let Some(bo) = self.bos.get_mut(&token.id) {
+                    bo.cpu_ptr = None;
+                    bo.cpu_token = None;
+                }
+            } else {
+                unmap_res?;
             }
         }
         let free_req = NativeAdrenoAbiBoFree { handle };
@@ -7959,7 +7974,7 @@ mod tests {
                     let mut cons = self.ring.hdr.cons_idx;
                     let mut last_f = self.ring.hdr.last_fence;
                     while cons != prod {
-                        let sl = self.ring.slots[(cons as usize) % submit_ring::SLOTS];
+                        let sl = self.ring.slots[(cons as usize) & (submit_ring::SLOTS - 1)];
                         assert!(sl.buffer_count >= 1 && sl.buffer_count <= 4);
                         assert!(sl.buffers[0].bytes > 0);
                         self.next_fence += 1;

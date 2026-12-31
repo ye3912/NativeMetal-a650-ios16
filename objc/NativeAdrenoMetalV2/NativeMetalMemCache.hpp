@@ -147,6 +147,17 @@ public:
         }
     }
 
+    template <class Fn>
+    void for_each(Fn &&fn) const {
+        std::vector<Value> snap;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            snap.reserve(order_.size());
+            for (const auto &n : order_) snap.push_back(n.val);
+        }
+        for (const auto &v : snap) fn(v);
+    }
+
     size_t size() const {
         std::lock_guard<std::mutex> lk(mu_);
         return order_.size();

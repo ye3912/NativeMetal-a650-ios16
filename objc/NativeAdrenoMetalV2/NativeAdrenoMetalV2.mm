@@ -2026,6 +2026,8 @@ static inline BOOL nm_v2_compute_a740_pvtmem_layout(uint32_t chipId,
 // Held strongly by NMV2DeviceState AND by all GPU resource / PSO / event objects so surviving
 // resources NEVER UAF if MTLDevice deallocates first — without creating any retain cycle with
 // NMV2DeviceState._pipelineCache!
+struct NMV2DeferredIoSurface { NmV2ResourceInfo res; IOSurfaceRef surf; };
+
 @interface NMV2BackendBox : NSObject {
 @public
     NMV2Lock _lock;
@@ -2033,7 +2035,7 @@ static inline BOOL nm_v2_compute_a740_pvtmem_layout(uint32_t chipId,
     NmV2Device *_dev;
     // Pure C IOSurfaceRef handles (guaranteed back-pointer-FREE — NEVER store ObjC objects or
     // caller blocks here so no retain cycle can ever pin the kernel connection!).
-    std::vector<IOSurfaceRef> _deferredIoSurfaces;
+    std::vector<NMV2DeferredIoSurface> _deferredIoSurfaces;
     // R14-3: Pure-leaf lock + device-level mirrors for linearizable `didModifyRange:` fast-path.
     // Strict lock DAG: {_ioSurfaceRootCond, _shadowCond, encoder, buffer} -> _didModifyFastLock -> d.pending_cpu_writes.
     os_unfair_lock _didModifyFastLock;
@@ -2042,6 +2044,8 @@ static inline BOOL nm_v2_compute_a740_pvtmem_layout(uint32_t chipId,
 }
 - (instancetype)initWithAcceleratorPort:(io_service_t)port;
 - (void)_deferIoSurfaceReleaseUntilDeviceClose:(IOSurfaceRef)surf;
+- (void)_deferIoSurfaceRelease:(IOSurfaceRef)surf resource:(NmV2ResourceInfo)res;
+- (BOOL)_drainDeferredIoSurfaces;
 @end
 
 @implementation NMV2BackendBox
@@ -2077,11 +2081,55 @@ static inline BOOL nm_v2_compute_a740_pvtmem_layout(uint32_t chipId,
     (void)nm_v2_device_set_priority(_dev, fgPrio, bgPrio);
     return self;
 }
-- (void)_deferIoSurfaceReleaseUntilDeviceClose:(IOSurfaceRef)surf {
+- (void)_deferIoSurfaceRelease:(IOSurfaceRef)surf resource:(NmV2ResourceInfo)res {
     if (!surf) return;
     NMV2_LOCK(self) {
-        _deferredIoSurfaces.push_back(surf);
+        for (const auto &e : _deferredIoSurfaces) {
+            if (e.surf == surf && e.res.token_id == res.token_id && e.res.token_generation == res.token_generation) {
+                CFRelease(surf);
+                return;
+            }
+        }
+        _deferredIoSurfaces.push_back(NMV2DeferredIoSurface{res, surf});
     }
+}
+- (void)_deferIoSurfaceReleaseUntilDeviceClose:(IOSurfaceRef)surf {
+    NmV2ResourceInfo empty{};
+    [self _deferIoSurfaceRelease:surf resource:empty];
+}
+- (BOOL)_drainDeferredIoSurfaces {
+    std::vector<NMV2DeferredIoSurface> pending;
+    NmV2Device *dev = nullptr;
+    NMV2_LOCK(self) {
+        if (_deferredIoSurfaces.empty() || !_dev) return NO;
+        dev = _dev;
+        pending.swap(_deferredIoSurfaces);
+    }
+    std::vector<NMV2DeferredIoSurface> keep;
+    std::vector<IOSurfaceRef> freed;
+    for (const auto &e : pending) {
+        if (!e.surf) continue;
+        if (e.res.token_id == 0ULL) {
+            keep.push_back(e);
+            continue;
+        }
+        uint32_t ds = NM_V2_DESTROY_PENDING;
+        (void)nm_v2_resource_destroy_ex(dev, e.res.token_id, e.res.token_generation,
+                                        e.res.token_kind, e.res.token_flags, &ds);
+        if (ds == NM_V2_DESTROY_FREED) freed.push_back(e.surf);
+        else keep.push_back(e);
+    }
+    for (IOSurfaceRef s : freed) CFRelease(s);
+    BOOL more = NO;
+    if (!keep.empty()) {
+        NMV2_LOCK(self) {
+            for (const auto &e : keep) {
+                if (e.res.token_id != 0ULL) more = YES;
+                _deferredIoSurfaces.push_back(e);
+            }
+        }
+    }
+    return more;
 }
 - (void)dealloc {
     // Destroy kernel connection FIRST so UniXNU `releaseAll()` drains jobs, unmaps all BOs,
@@ -2090,8 +2138,8 @@ static inline BOOL nm_v2_compute_a740_pvtmem_layout(uint32_t chipId,
         nm_v2_device_destroy(_dev);
         _dev = nullptr;
     }
-    for (IOSurfaceRef surf : _deferredIoSurfaces) {
-        if (surf) CFRelease(surf);
+    for (const auto &e : _deferredIoSurfaces) {
+        if (e.surf) CFRelease(e.surf);
     }
     _deferredIoSurfaces.clear();
     if (_acceleratorPort) {
@@ -2254,6 +2302,7 @@ static inline void nm_v2_untag_ubwc_companion_id(IOSurfaceRef anchor, uint32_t e
 @implementation NMV2IoSurfaceRoot
 - (void)dealloc {
     uint32_t destroyStatus = NM_V2_DESTROY_FREED;
+    const NmV2ResourceInfo savedRes = _res;
     if (_res.token_id != 0) {
         NmV2Device *dev = _backendBox ? _backendBox->_dev : nullptr;
         if (dev) {
@@ -2273,7 +2322,7 @@ static inline void nm_v2_untag_ubwc_companion_id(IOSurfaceRef anchor, uint32_t e
         if (destroyStatus == NM_V2_DESTROY_FREED || !_backendBox) {
             CFRelease(_iosurface);
         } else {
-            [_backendBox _deferIoSurfaceReleaseUntilDeviceClose:_iosurface];
+            [_backendBox _deferIoSurfaceRelease:_iosurface resource:savedRes];
         }
         _iosurface = nullptr;
     }
@@ -4144,6 +4193,7 @@ static void nm_v2_rotate_writeback_plane(uint8_t *dstPhys, size_t physBpr, size_
 @implementation NMV2IoSurfaceShadowRoot
 - (void)dealloc {
     uint32_t destroyStatus = NM_V2_DESTROY_FREED;
+    const NmV2ResourceInfo savedRes = _res;
     if (_res.token_id != 0) {
         NmV2Device *dev = _backendBox ? _backendBox->_dev : nullptr;
         if (dev) {
@@ -4156,7 +4206,7 @@ static void nm_v2_rotate_writeback_plane(uint8_t *dstPhys, size_t physBpr, size_
         if (destroyStatus == NM_V2_DESTROY_FREED || !_backendBox) {
             CFRelease(_iosurface);
         } else {
-            [_backendBox _deferIoSurfaceReleaseUntilDeviceClose:_iosurface];
+            [_backendBox _deferIoSurfaceRelease:_iosurface resource:savedRes];
         }
         _iosurface = nullptr;
     }
@@ -4976,6 +5026,7 @@ static inline BOOL nm_v2_iosurface_idle_root_expired(NMV2IoSurfaceRoot *r, uint6
                     [strongSelf _purgeTransientBoPool];
                     [strongSelf _purgeSmallBufferSlabsForFault:NO];
                     [strongSelf _purgeOwnedBoPoolForFault:NO];
+                    if (strongSelf->_backendBox) (void)[strongSelf->_backendBox _drainDeferredIoSurfaces];
                     const unsigned long mpFlags = dispatch_source_get_data(strongSelf->_ioSurfaceMemPressureSource);
                     const BOOL isCriticalMp =
                         ((mpFlags & (DISPATCH_MEMORYPRESSURE_CRITICAL | 0x20UL)) != 0UL);
@@ -5421,7 +5472,10 @@ static inline BOOL nm_v2_iosurface_idle_root_expired(NMV2IoSurfaceRoot *r, uint6
     evicted = nil;
     if (_dev && nowNs != UINT64_MAX) {
         uint64_t rustRetryMs = 0ULL;
-        if (nm_v2_device_sweep_idle_pools(_dev, 3000ULL, &rustRetryMs) == NM_V2_OK && rustRetryMs > 0ULL) {
+        const BOOL moreDef = _backendBox ? [_backendBox _drainDeferredIoSurfaces] : NO;
+        const int32_t swRc = nm_v2_device_sweep_idle_pools(_dev, 3000ULL, &rustRetryMs);
+        if (moreDef && (rustRetryMs == 0ULL || rustRetryMs > 500ULL)) rustRetryMs = 500ULL;
+        if ((swRc == NM_V2_OK || moreDef) && rustRetryMs > 0ULL) {
             const uint64_t deltaNs = (rustRetryMs <= UINT64_MAX / 1000000ULL)
                 ? (rustRetryMs * 1000000ULL) : UINT64_MAX;
             const uint64_t rustDeadline = (nowNs <= UINT64_MAX - deltaNs)
@@ -9393,7 +9447,7 @@ nmv2_ios_root_unlocked:
         placeholder->_iosurface = nullptr;
         if (s) {
             if (ds == NM_V2_DESTROY_FREED || !_backendBox) CFRelease(s);
-            else [_backendBox _deferIoSurfaceReleaseUntilDeviceClose:s];
+            else [_backendBox _deferIoSurfaceRelease:s resource:boInfo];
         }
         if (outRc) *outRc = NM_V2_ERR_FAULT;
         _diagShadowImportFails.fetch_add(1ULL, std::memory_order_relaxed);
@@ -12444,6 +12498,17 @@ static void nm_v2_trim_mem_caches(BOOL critical) {
 #endif
     } else {
         sNmV2MslMemCache.trim_to(64u);
+        sNmV2MslMemCache.for_each([](const std::shared_ptr<NmV2MslCachedLibrary> &lib) {
+            if (!lib) return;
+            for (const auto &fn : lib->funcs) {
+                if (!fn) continue;
+                std::lock_guard<std::mutex> lk(fn->mu);
+                fn->reflArgsCache.clear();
+#if NM_V2_HAS_AIR_COMPILER
+                fn->specCache.clear();
+#endif
+            }
+        });
         sNmV2PsoMemCache.trim_to(64u);
 #if NM_V2_HAS_AIR_COMPILER && NM_V2_HAS_AIR_CACHE
         sNmV2AirMemCache.trim_to(64u);
@@ -15671,7 +15736,7 @@ static const NMV2GlirCodegenAPI &nm_v2_glir_codegen_api(void) {
             auto dMB = (void (*)(void *))dlsym(candLlvm, "LLVMDisposeMemoryBuffer");
             auto dMod = (void (*)(void *))dlsym(candLlvm, "LLVMDisposeModule");
             auto dCtx = (void (*)(void *))dlsym(candLlvm, "LLVMContextDispose");
-            if (!ctxC || !wBC || !bStart || !bSize || !dMB || !dMod || !dCtx) continue;
+            if (!ctxC || !wBC || !bStart || !bSize || !dMB || !dMod || !dCtx) { dlclose(candLlvm); continue; }
 
             // Load libGLDPlugin<ver>.dylib directly via dlopen (dyld shared cache; do NOT call access()).
             void *candGld = nullptr;
@@ -15686,6 +15751,7 @@ static const NMV2GlirCodegenAPI &nm_v2_glir_codegen_api(void) {
                     if (initFn && genPR) {
                         initFn();
                     } else {
+                        dlclose(candGld);
                         candGld = nullptr;
                         genPR = nullptr;
                     }
@@ -15713,6 +15779,7 @@ static const NMV2GlirCodegenAPI &nm_v2_glir_codegen_api(void) {
                     genGles = gFn;
                     break;
                 }
+                dlclose(cand);
             }
 
             if (genPR || genGles) {
@@ -15736,6 +15803,9 @@ static const NMV2GlirCodegenAPI &nm_v2_glir_codegen_api(void) {
                 sApi.llvmReady = YES;
                 break;
             }
+            if (candGles) dlclose(candGles);
+            if (candGld) dlclose(candGld);
+            dlclose(candLlvm);
         }
 
         nm_v2_diag_logf("GLIR codegen init ready=%d ver=%s llvm=%p gld=%p gldPR=%p glesLib=%p gles=%p",
@@ -25269,11 +25339,13 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
 - (void)newFunctionWithName:(NSString *)name
              constantValues:(MTLFunctionConstantValues *)constantValues
           completionHandler:(void (^)(id<MTLFunction> __nullable function, NSError * __nullable error))completionHandler {
+    NSString *nameCopy = [name copy];
+    MTLFunctionConstantValues *cvCopy = [constantValues copy];
     nm_v2_dispatch_async_compile(^{
         NSError *err = nil;
-        id<MTLFunction> fn = constantValues
-            ? [self newFunctionWithName:name constantValues:constantValues error:&err]
-            : [self newFunctionWithName:name];
+        id<MTLFunction> fn = cvCopy
+            ? [self newFunctionWithName:nameCopy constantValues:cvCopy error:&err]
+            : [self newFunctionWithName:nameCopy];
         if (!fn && !err) {
             err = nm_make_library_error(
                 MTLLibraryErrorFunctionNotFound,
@@ -25302,10 +25374,12 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
              constantValues:(MTLFunctionConstantValues *)constantValues
             pipelineLibrary:(id)pipelineLibrary
           completionHandler:(void (^)(id<MTLFunction> __nullable function, NSError * __nullable error))completionHandler {
+    NSString *nameCopy = [name copy];
+    MTLFunctionConstantValues *cvCopy = [constantValues copy];
     nm_v2_dispatch_async_compile(^{
         NSError *err = nil;
-        id<MTLFunction> fn = [self newFunctionWithName:name
-                                        constantValues:constantValues
+        id<MTLFunction> fn = [self newFunctionWithName:nameCopy
+                                        constantValues:cvCopy
                                        pipelineLibrary:pipelineLibrary
                                                  error:&err];
         if (completionHandler) completionHandler(fn, err);
@@ -25351,9 +25425,10 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
 }
 - (void)newFunctionWithDescriptor:(MTLFunctionDescriptor *)descriptor
                 completionHandler:(void (^)(id<MTLFunction> __nullable function, NSError * __nullable error))completionHandler {
+    MTLFunctionDescriptor *descCopy = [descriptor copy];
     nm_v2_dispatch_async_compile(^{
         NSError *err = nil;
-        id<MTLFunction> fn = [self newFunctionWithDescriptor:descriptor error:&err];
+        id<MTLFunction> fn = [self newFunctionWithDescriptor:descCopy error:&err];
         if (completionHandler) completionHandler(fn, err);
     });
 }
@@ -25382,9 +25457,10 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
 - (void)newIntersectionFunctionWithDescriptor:(MTLIntersectionFunctionDescriptor *)descriptor
                             completionHandler:(void (^)(id<MTLFunction> function, NSError *error))completionHandler {
     if (!completionHandler) return;
-    dispatch_async(nm_v2_async_compile_queue(), ^{
+    MTLIntersectionFunctionDescriptor *descCopy = [descriptor copy];
+    nm_v2_dispatch_async_compile(^{
         NSError *err = nil;
-        id<MTLFunction> fn = [self newIntersectionFunctionWithDescriptor:descriptor error:&err];
+        id<MTLFunction> fn = [self newIntersectionFunctionWithDescriptor:descCopy error:&err];
         completionHandler(fn, err);
     });
 }
@@ -47478,7 +47554,8 @@ static std::shared_ptr<NmV2MslCachedLibrary> nm_v2_build_msl_cached_library(NMV2
             if (proto->_functionType != MTLFunctionTypeVertex &&
                 proto->_functionType != MTLFunctionTypeFragment) continue;
             if (!cands) cands = [[NSMutableArray alloc] initWithCapacity:2];
-            [cands addObject:nm_v2_clone_function_for_compile(proto)];
+            NMV2Function *cloned = nm_v2_clone_function_for_compile(proto);
+            if (cloned) [cands addObject:cloned];
         }
         if (cands.count == 0) return;
         if (sNmV2SpecPrecompileInFlight.fetch_add(1u, std::memory_order_relaxed) >= 2u) {
@@ -47988,9 +48065,11 @@ static std::shared_ptr<NmV2MslCachedLibrary> nm_v2_build_msl_cached_library(NMV2
 - (void)newLibraryWithSource:(NSString *)source
                      options:(MTLCompileOptions *)options
            completionHandler:(MTLNewLibraryCompletionHandler)completionHandler {
+    NSString *srcCopy = [source copy];
+    MTLCompileOptions *optsCopy = [options copy];
     nm_v2_dispatch_async_compile(^{
         NSError *err = nil;
-        id<MTLLibrary> lib = [self newLibraryWithSource:source options:options error:&err];
+        id<MTLLibrary> lib = [self newLibraryWithSource:srcCopy options:optsCopy error:&err];
         if (completionHandler) completionHandler(lib, err);
     });
 }
@@ -48465,9 +48544,10 @@ static NMV2StitchGraphData *nm_v2_flatten_stitch_graph(MTLFunctionStitchingGraph
 
 - (void)newLibraryWithStitchedDescriptor:(MTLStitchedLibraryDescriptor *)descriptor
                        completionHandler:(MTLNewLibraryCompletionHandler)completionHandler {
+    MTLStitchedLibraryDescriptor *descCopy = [descriptor copy];
     nm_v2_dispatch_async_compile(^{
         NSError *err = nil;
-        id<MTLLibrary> lib = [self newLibraryWithStitchedDescriptor:descriptor error:&err];
+        id<MTLLibrary> lib = [self newLibraryWithStitchedDescriptor:descCopy error:&err];
         if (completionHandler) completionHandler(lib, err);
     });
 }
@@ -48733,9 +48813,10 @@ static_assert(sizeof(NMV2ImageFilterArgumentSPI) == 24 && sizeof(NMV2ImageFilter
 
 - (void)newLibraryWithDescriptor:(id)descriptor
                completionHandler:(MTLNewLibraryCompletionHandler)completionHandler {
+    id descCopy = [descriptor respondsToSelector:@selector(copyWithZone:)] ? [descriptor copy] : descriptor;
     nm_v2_dispatch_async_compile(^{
         NSError *err = nil;
-        id<MTLLibrary> lib = [self newLibraryWithDescriptor:descriptor error:&err];
+        id<MTLLibrary> lib = [self newLibraryWithDescriptor:descCopy error:&err];
         if (completionHandler) completionHandler(lib, err);
     });
 }
@@ -48752,7 +48833,9 @@ static const char *nm_v2_compiler_rev_str(uint32_t chipId) {
 
 #if NM_V2_HAS_AIR_COMPILER
 static NMV2Function *nm_v2_clone_function_for_compile(NMV2Function *src) {
+    if (!src) return nil;
     NMV2Function *fn = [[NMV2Function alloc] init];
+    if (!fn) return nil;
     fn->_device = src->_device;
     fn->_parentLibrary = src->_parentLibrary;
     fn->_isOpenCL = src->_isOpenCL;
@@ -49292,9 +49375,10 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
 
 - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor
                             completionHandler:(MTLNewComputePipelineStateCompletionHandler)completionHandler {
+    MTLComputePipelineDescriptor *descCopy = [descriptor copy];
     nm_v2_dispatch_async_compile(^{
         NSError *err = nil;
-        id<MTLComputePipelineState> pso = [self newComputePipelineStateWithDescriptor:descriptor error:&err];
+        id<MTLComputePipelineState> pso = [self newComputePipelineStateWithDescriptor:descCopy error:&err];
         if (completionHandler) completionHandler(pso, err);
     });
 }
@@ -49302,10 +49386,11 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
 - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor
                                       options:(MTLPipelineOption)options
                             completionHandler:(MTLNewComputePipelineStateWithReflectionCompletionHandler)completionHandler {
+    MTLComputePipelineDescriptor *descCopy = [descriptor copy];
     nm_v2_dispatch_async_compile(^{
         NSError *err = nil;
         MTLComputePipelineReflection *refl = nil;
-        id<MTLComputePipelineState> pso = [self newComputePipelineStateWithDescriptor:descriptor
+        id<MTLComputePipelineState> pso = [self newComputePipelineStateWithDescriptor:descCopy
                                                                               options:options
                                                                            reflection:&refl
                                                                                 error:&err];
@@ -51502,9 +51587,10 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
 
 - (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
                            completionHandler:(MTLNewRenderPipelineStateCompletionHandler)completionHandler {
+    MTLRenderPipelineDescriptor *descCopy = [descriptor copy];
     nm_v2_dispatch_async_compile(^{
         NSError *err = nil;
-        id<MTLRenderPipelineState> pso = [self newRenderPipelineStateWithDescriptor:descriptor error:&err];
+        id<MTLRenderPipelineState> pso = [self newRenderPipelineStateWithDescriptor:descCopy error:&err];
         if (completionHandler) completionHandler(pso, err);
     });
 }
@@ -51512,10 +51598,11 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
 - (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
                                      options:(MTLPipelineOption)options
                            completionHandler:(MTLNewRenderPipelineStateWithReflectionCompletionHandler)completionHandler {
+    MTLRenderPipelineDescriptor *descCopy = [descriptor copy];
     nm_v2_dispatch_async_compile(^{
         NSError *err = nil;
         MTLRenderPipelineReflection *refl = nil;
-        id<MTLRenderPipelineState> pso = [self newRenderPipelineStateWithDescriptor:descriptor
+        id<MTLRenderPipelineState> pso = [self newRenderPipelineStateWithDescriptor:descCopy
                                                                             options:options
                                                                          reflection:&refl
                                                                               error:&err];
