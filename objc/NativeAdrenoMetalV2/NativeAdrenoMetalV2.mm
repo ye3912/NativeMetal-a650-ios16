@@ -47510,17 +47510,21 @@ static std::shared_ptr<NmV2MslCachedLibrary> nm_v2_build_msl_cached_library(NMV2
         if (mslUnifiedStore) {
             if (!diskMtlb) diskMtlb = [nlib->_metallibData copy];
             if (diskMtlb && diskMtlb.length >= 4u) {
+                // Capture by value locally inside the [&] lambda so dispatch_async never
+                // retains dangling reference pointers to the enclosing stack frame.
+                const NmShaderStoreHandle *storeCap = mslUnifiedStore;
+                const uint32_t chipCap = mslChipId;
                 const std::array<uint8_t, 32> dig = mslMemKey.bytes;
                 if (nm_v2_async_disk_cache_enabled() &&
                     sNmV2DiskCacheStoreInFlight.load(std::memory_order_relaxed) < 64u) {
                     sNmV2DiskCacheStoreInFlight.fetch_add(1u, std::memory_order_relaxed);
                     dispatch_async(nm_v2_disk_cache_store_queue(), ^{
-                        (void)nm_shader_store_put(mslUnifiedStore, NM_SHADER_STORE_NS_MSL, mslChipId,
+                        (void)nm_shader_store_put(storeCap, NM_SHADER_STORE_NS_MSL, chipCap,
                                                   dig.data(), (const uint8_t *)diskMtlb.bytes, diskMtlb.length);
                         sNmV2DiskCacheStoreInFlight.fetch_sub(1u, std::memory_order_relaxed);
                     });
                 } else {
-                    (void)nm_shader_store_put(mslUnifiedStore, NM_SHADER_STORE_NS_MSL, mslChipId,
+                    (void)nm_shader_store_put(storeCap, NM_SHADER_STORE_NS_MSL, chipCap,
                                               dig.data(), (const uint8_t *)diskMtlb.bytes, diskMtlb.length);
                 }
             }
