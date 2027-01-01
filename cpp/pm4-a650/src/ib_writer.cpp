@@ -1592,7 +1592,7 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
     const bool dirty_non_buf = dirty_ccu_or_blit || ((dirty_domains_ & NM_DIRTY_IMAGE_WRITE) != 0u);
     const bool is_indirect_read = (resource_hints & 64u) != 0u;
     const bool is_explicit_untracked = (resource_hints & 128u) != 0u;
-    const bool allow_a740_ubwc_uche = !is_a750() && !sDisableUbwcUcheCoherent;
+    const bool allow_a740_ubwc_uche = !is_a750() && !is_a650() && !sDisableUbwcUcheCoherent;
     const bool ubwc_ok = ((resource_hints & 2u) == 0u) || allow_a740_ubwc_uche;
     const bool ccu_ok_for_sp =
         !dirty_ccu_or_blit ||
@@ -1613,7 +1613,7 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
            (((resource_hints & 16u) != 0u) && !dirty_non_buf))) ||
          (!sDisableCsTexUche &&
           ((((resource_hints & 1u) != 0u) && ((resource_hints & 8u) == 0u) && tex_ccu_ok_for_sp) ||
-           (!is_a750() && heap_ok_for_sp && ((resource_hints & 8u) != 0u)))));
+           (!is_a750() && !is_a650() && heap_ok_for_sp && ((resource_hints & 8u) != 0u)))));
     if (cs_to_cs_buf) {
         if (log_fast_sync_enabled()) {
             record_fs_hist(src_stages, dst_stages, resource_hints, dirty_domains_, false, false, true);
