@@ -4645,7 +4645,11 @@ NmEmitStatus emit_sysmem_lrz_update_for_draw(IbWriter &writer, NmSysmemLrzState 
             const bool z_always_or_never =
                 z_test && (ds.depth_compare_func == NM_COMPARE_ALWAYS ||
                            ds.depth_compare_func == NM_COMPARE_NEVER);
+            // r545 (Mesa tu_cmd_buffer.cc:8437-8444, QCTDD05884411): A650 hangs with
+            // A6XX_EARLY_Z_LATE_Z on combined D+S (D32_SFLOAT_S8_UINT) + fs_kill/stencil.
+            const bool a650_ezlz_ds_erratum = writer.is_a650() && lrz.has_stencil_plane;
             if (!lrz.has_depth_plane || !ds_test_enable || f_on_dfail || b_on_dfail ||
+                a650_ezlz_ds_erratum ||
                 lrz.pipe_sample_shading || (!z_write && !sten_writes && z_always_or_never)) {
                 want_z_mode = A6XX_LATE_Z;
             } else {

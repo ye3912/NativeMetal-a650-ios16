@@ -2564,6 +2564,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         ext2_ptr && ((ext2_ptr->ext2_flags & NM_EXT2_FLAG_ALPHA_TO_COVERAGE) != 0u);
                     pstate.lrz.has_depth_plane = pstate.has_depth_plane;
                     pstate.lrz.ds_is_s8_only = pstate.ds_is_s8_only;
+                    pstate.lrz.has_stencil_plane = pstate.has_stencil_plane;
                     pstate.lrz.last_z_mode_valid = true;
                     pstate.lrz.last_z_mode = static_cast<uint32_t>(
                         (pstate.ds_is_s8_only || pstate.lrz.pipe_force_late_z ||
@@ -9769,9 +9770,11 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
 
                 const bool b2t = (cmd.opcode == NM_CMD_BLIT_COPY_BUFFER_TO_TEXTURE);
                 B2tA2dPlan b2t_plan{};
+                // r545: TPL1_A2D_BLT_CNTL (r2d_src_buffer_unaligned) is A7XX-only (tu_clear_blit.cc:606);
+                // A650 drops start_offset_texels, so never enter unaligned A2D B2T on A650.
                 const bool use_a2d = plan_b2t_t2b_a2d(
                     b2t, cp, hw_fmt, fmt_swap, fmt_ifmt, bpp,
-                    sDisableB2tUnalignedA2d, sB2tUnalignedA2dMinBytes, b2t_plan);
+                    sDisableB2tUnalignedA2d || writer.is_a650(), sB2tUnalignedA2dMinBytes, b2t_plan);
                 static const bool log_b2t_stats = []() {
                     const char *v = getenv("NATIVE_METAL_LOG_BLIT_STATS");
                     return v && v[0] && v[0] != '0';

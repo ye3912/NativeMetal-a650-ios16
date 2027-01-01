@@ -1258,6 +1258,7 @@ struct NmSysmemLrzState {
     bool pipe_all_color_writes_skipped = false;
     bool has_depth_plane = true;
     bool ds_is_s8_only = false;
+    bool has_stencil_plane = false;
     // Dedup cache for emitted GRAS_LRZ_CNTL / GRAS_LRZ_CNTL2 / RB_LRZ_CNTL / DEPTH_PLANE_CNTL:
     bool last_regs_valid = false;
     uint32_t last_gras_lrz_cntl = 0u;

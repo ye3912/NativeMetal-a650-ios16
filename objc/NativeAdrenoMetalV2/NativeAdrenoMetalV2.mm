@@ -43511,9 +43511,12 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
     //   UBWC 4.0 when eligible, otherwise ALWAYS allocate Depth/Stencil as NM_LAYOUT_TILED_6_3.
     // - Color Private/Memoryless 1x 2D textures (width >= 16, mips == 1, layers == 1) use UBWC 4.0
     //   when format supports UBWC unless NATIVE_METAL_DISABLE_UBWC=1.
-    static const BOOL sDisableSharedSrTiled = []() {
+    // r545: Return -1 if unset (default OFF on A650 so dynamic CPU-updated Shared 2D font/UI
+    // atlases stay LINEAR; explicit "0" enables on A650, "1" disables on all chips).
+    static const int sDisableSharedSrTiledOpt = []() -> int {
         const char *e = getenv("NATIVE_METAL_DISABLE_SHARED_SR_TILED");
-        return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
+        if (!e || e[0] == '\0') return -1;
+        return (e[0] != '0') ? 1 : 0;
     }();
     static const BOOL sPrivNonCohTex = []() {
         const char *e = getenv("NM_PRIVATE_BO_NONCOHERENT");
@@ -43548,8 +43551,9 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
     const BOOL isBgra8Fmt = (fmt == NM_FMT_BGRA8_UNORM || fmt == NM_FMT_BGRA8_UNORM_SRGB);
     const uint64_t srRawBytes = (uint64_t)desc.width * (uint64_t)desc.height * (uint64_t)srBpp;
     const BOOL isA650 = (chipId == NM_ADRENO650_CHIP_ID);
+    const BOOL sDisableSharedSrTiledEff = (sDisableSharedSrTiledOpt >= 0) ? (sDisableSharedSrTiledOpt != 0) : isA650;
     const BOOL isSharedSrTiled =
-        ((isA750 || isA650) && !sDisableSharedSrTiled && !nm_v2_is_window_server_proc() &&
+        ((isA750 || isA650) && !sDisableSharedSrTiledEff && !nm_v2_is_window_server_proc() &&
          isCpuAccessibleTex &&
          !isDepthStencil && !isSharedRtUbwc && isSharedSrPot2d && !isBgra8Fmt &&
          ((desc.usage & MTLTextureUsageShaderRead) != 0) &&
