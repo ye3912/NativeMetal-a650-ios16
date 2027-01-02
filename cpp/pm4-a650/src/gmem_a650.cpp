@@ -1553,7 +1553,8 @@ NmEmitStatus emit_gmem_a650_binning_begin(IbWriter &writer,
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
 
-    NmEmitStatus st = writer.emit_reg32(VPC_SO_OVERRIDE(A6XX, .disable = false));
+    // r547: NativeMetal has no transform feedback; keep VPC_SO_OVERRIDE disabled (Turnip tu_cmd_buffer.cc:2237).
+    NmEmitStatus st = writer.emit_reg32(VPC_SO_OVERRIDE(A6XX, .disable = true));
     if (st != NM_EMIT_OK) return st;
     st = emit_a650_bin_size(writer, plan.bin_w, plan.bin_h, BINNING_PASS,
                             BUFFERS_IN_GMEM, LRZ_FEEDBACK_EARLY_Z_LATE_Z);
@@ -2173,7 +2174,7 @@ NmEmitStatus emit_gmem_a650_pass_epilogue(IbWriter &writer) {
     if (st != NM_EMIT_OK) return st;
     st = writer.emit_pkt7(CP_SKIP_IB2_ENABLE_LOCAL, &zero, 1);
     if (st != NM_EMIT_OK) return st;
-    st = writer.emit_reg32(VPC_SO_OVERRIDE(A6XX, .disable = false));
+    st = writer.emit_reg32(VPC_SO_OVERRIDE(A6XX, .disable = true));
     if (st != NM_EMIT_OK) return st;
 
     /* Line above already ran CP_WAIT_FOR_IDLE after CCU/UCHE invalidate; skip dup WFI. */

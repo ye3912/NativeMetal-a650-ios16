@@ -2565,6 +2565,21 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
         // A650 status: GRAS_MODE_CNTL=0 pending targeted device verification; keep default unchanged.
         GRAS_MODE_CNTL(A6XX, .dword = is_a650() ? 0x0u : 0x2u),
         A6XX_RB_UNKNOWN_8818(.dword = 0u),
+        // r547: complete Mesa tu6_init_static_regs<A6XX> (tu_cmd_buffer.cc:2196-2263).
+        // All 13 registers verified outside Linux v6.6 a650_protect (39 entries).
+        { .reg = REG_A6XX_SP_NC_MODE_CNTL_2, .value = 0u },
+        { .reg = REG_A6XX_SP_PERFCTR_SHADER_MASK, .value = 0x3fu },
+        { .reg = REG_A6XX_RB_UNKNOWN_881B, .value = 0u },
+        { .reg = REG_A6XX_RB_UNKNOWN_881C, .value = 0u },
+        { .reg = REG_A6XX_RB_UNKNOWN_881D, .value = 0u },
+        { .reg = REG_A6XX_RB_UNKNOWN_881E, .value = 0u },
+        RB_UNKNOWN_88F0(A6XX, .dword = 0u),
+        GRAS_SC_SCREEN_SCISSOR_CNTL(A6XX, .dword = 0u),
+        VPC_UNKNOWN_9210(A6XX, .dword = 0u),
+        VPC_UNKNOWN_9211(A6XX, .dword = 0u),
+        VPC_LB_MODE_CNTL(A6XX, .dword = 0u),
+        PC_CONTEXT_SWITCH_GFX_PREEMPTION_MODE(A6XX, .dword = 0u),
+        SP_REG_PROG_ID_3(A6XX, .dword = 0xfcu),
         A6XX_RB_ALPHA_TEST_CNTL(.dword = 0u),
         (struct fd_reg_pair){.reg = 0xFFFFu, .value = 0u},
         (struct fd_reg_pair){.reg = 0xFFFFu, .value = 0u},

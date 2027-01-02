@@ -967,6 +967,93 @@ int main() {
         assert(saw_ev == 3u && saw_wfi == 1u && saw_flush_color_ts);
         std::printf("  CP_EVENT_WRITE7->CP_EVENT_WRITE tracking (clean/resolve/lrz/wfi) OK\n");
     }
+    {
+        std::printf("[TEST 10] A650 static init completeness, CP_PROTECT check, and VPC_SO_OVERRIDE...\n");
+        IbLimits lim{};
+        lim.chip_id = NM_ADRENO650_CHIP_ID;
+        lim.emit_ib1_preamble = true;
+        lim.max_dwords_per_ib = 4096;
+        IbWriter w(lim);
+        assert(w.ensure_budget(512, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
+        assert(w.ensure_a740_3d_static_init() == NM_EMIT_OK);
+        SegmentedBatch out{};
+        assert(w.finish(out) == NM_EMIT_OK);
+
+        // Exact Linux v6.6 a650_protect (39 entries): (start, inclusive_end).
+        struct ProtRange { uint32_t start; uint32_t end; };
+        static const ProtRange kA650Protect[] = {
+            {0x00000u, 0x00000u + 0x04ffu}, {0x00501u, 0x00501u + 0x0005u},
+            {0x0050bu, 0x0050bu + 0x02f4u}, {0x0050eu, 0x0050eu + 0x0000u},
+            {0x00510u, 0x00510u + 0x0000u}, {0x00534u, 0x00534u + 0x0000u},
+            {0x00800u, 0x00800u + 0x0082u}, {0x008a0u, 0x008a0u + 0x0008u},
+            {0x008abu, 0x008abu + 0x0024u}, {0x008deu, 0x008deu + 0x00aeu},
+            {0x00900u, 0x00900u + 0x004du}, {0x0098du, 0x0098du + 0x0272u},
+            {0x00e00u, 0x00e00u + 0x0001u}, {0x00e03u, 0x00e03u + 0x000cu},
+            {0x03c00u, 0x03c00u + 0x00c3u}, {0x03cc4u, 0x03cc4u + 0x1fffu},
+            {0x08630u, 0x08630u + 0x01cfu}, {0x08e00u, 0x08e00u + 0x0000u},
+            {0x08e08u, 0x08e08u + 0x0000u}, {0x08e50u, 0x08e50u + 0x001fu},
+            {0x08e80u, 0x08e80u + 0x027fu}, {0x09624u, 0x09624u + 0x01dbu},
+            {0x09e60u, 0x09e60u + 0x0011u}, {0x09e78u, 0x09e78u + 0x0187u},
+            {0x0a630u, 0x0a630u + 0x01cfu}, {0x0ae02u, 0x0ae02u + 0x0000u},
+            {0x0ae50u, 0x0ae50u + 0x032fu}, {0x0b604u, 0x0b604u + 0x0000u},
+            {0x0b608u, 0x0b608u + 0x0007u}, {0x0be02u, 0x0be02u + 0x0001u},
+            {0x0be20u, 0x0be20u + 0x17dfu}, {0x0f000u, 0x0f000u + 0x0bffu},
+            {0x0fc00u, 0x0fc00u + 0x1fffu}, {0x18400u, 0x18400u + 0x1fffu},
+            {0x1a800u, 0x1a800u + 0x1fffu}, {0x1f400u, 0x1f400u + 0x0443u},
+            {0x1f844u, 0x1f844u + 0x007bu}, {0x1f887u, 0x1f887u + 0x001bu},
+            {0x1f8c0u, 0x1f8c0u + 0x0000u},
+        };
+        struct ExpectReg { uint32_t reg; uint32_t val; bool seen; };
+        ExpectReg expect[] = {
+            {0xae04u, 0x00u, false}, {0xae0fu, 0x3fu, false},
+            {0x881bu, 0x00u, false}, {0x881cu, 0x00u, false},
+            {0x881du, 0x00u, false}, {0x881eu, 0x00u, false},
+            {0x88f0u, 0x00u, false}, {0x80afu, 0x00u, false},
+            {0x9210u, 0x00u, false}, {0x9211u, 0x00u, false},
+            {0x9602u, 0x00u, false}, {0x9e72u, 0x00u, false},
+            {0xb986u, 0xfcu, false}, {0x9306u, 0x01u, false},
+        };
+        auto check_reg = [&](uint32_t r, uint32_t v) {
+            for (const auto &pr : kA650Protect) {
+                if (r >= pr.start && r <= pr.end) {
+                    std::fprintf(stderr, "FAIL: static init wrote CP_PROTECT reg 0x%x\n", r);
+                    assert(false);
+                }
+            }
+            for (auto &ex : expect) {
+                if (ex.reg == r) {
+                    assert(v == ex.val);
+                    ex.seen = true;
+                }
+            }
+        };
+        for (size_t i = 0; i < out.words.size();) {
+            uint32_t h0 = out.words[i], ty = h0 >> 28;
+            if (ty == 4u) {
+                uint32_t cnt = h0 & 0x7Fu;
+                uint32_t base = (h0 >> 8) & 0x3FFFFu;
+                for (uint32_t k = 0; k < cnt; ++k) check_reg(base + k, out.words[i + 1u + k]);
+                i += 1u + cnt;
+            } else if (ty == 7u) {
+                uint32_t op = (h0 >> 16) & 0x7Fu, cnt = h0 & 0x7FFFu;
+                if (op == CP_CONTEXT_REG_BUNCH) {
+                    for (uint32_t k = 0; k + 1u < cnt; k += 2u) {
+                        check_reg(out.words[i + 1u + k] & 0x3FFFFu, out.words[i + 2u + k]);
+                    }
+                }
+                i += 1u + cnt;
+            } else {
+                break;
+            }
+        }
+        for (const auto &ex : expect) {
+            if (!ex.seen) {
+                std::fprintf(stderr, "FAIL: missing static init reg 0x%x\n", ex.reg);
+                assert(false);
+            }
+        }
+        std::printf("  All 13 Mesa A6XX static init regs present & CP_PROTECT-clean OK\n");
+    }
     std::printf("ALL A650 r500 UNIT TESTS PASSED!\n");
     return 0;
 }
