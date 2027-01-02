@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 // Comprehensive Adreno 650 (0x06050002) PM4 unit test suite (r500 / Peer Review Point 8).
 // Covers:
 //  1. 0x3000 GMEM block alignment & 96/192 tile width alignment/rounding
@@ -865,6 +866,41 @@ int main() {
     test_1_gmem_blocks_and_tile_alignment();
     test_2_ccu_clean_before_inv_and_mode_switch();
     test_3_4_5_6_7_end_to_end();
+    // [TEST 8] A650 NM_DIRTY_BLIT_CACHE must bypass Fast Path B and emit CCU_RESOLVE_CLEAN.
+    {
+        std::printf("[TEST 8] A650 NM_DIRTY_BLIT_CACHE bypasses Fast Path B...\n");
+        IbLimits lim{};
+        lim.chip_id = NM_ADRENO650_CHIP_ID;
+        lim.emit_ib1_preamble = false;
+        lim.max_dwords_per_ib = 4096;
+        IbWriter w(lim);
+        assert(w.ensure_budget(256, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
+        w.clear_dirty_domains();
+        w.mark_dirty(IbWriter::NM_DIRTY_BLIT_CACHE);
+        assert(w.emit_a740_barrier_ex(true, true, true,
+                                      NM_STAGE_COLOR_OUTPUT, NM_STAGE_COLOR_OUTPUT, 0u) == NM_EMIT_OK);
+        SegmentedBatch out{};
+        assert(w.finish(out) == NM_EMIT_OK);
+        bool saw_resolve_clean = false;
+        for (size_t i = 0; i < out.words.size();) {
+            uint32_t h0 = out.words[i], ty = h0 >> 28;
+            if (ty == 4u) {
+                i += 1u + (h0 & 0x7Fu);
+            } else if (ty == 7u) {
+                uint32_t op = (h0 >> 16) & 0x7Fu, cnt = h0 & 0x7FFFu;
+                if ((op == CP_EVENT_WRITE || op == CP_EVENT_WRITE7) && cnt >= 1u &&
+                    (out.words[i + 1] & 0xFFu) == CCU_RESOLVE_CLEAN) {
+                    saw_resolve_clean = true;
+                }
+                i += 1u + cnt;
+            } else {
+                break;
+            }
+        }
+        assert(saw_resolve_clean && "A650 must emit CCU_RESOLVE_CLEAN when NM_DIRTY_BLIT_CACHE is set");
+        assert((w.dirty_domains() & IbWriter::NM_DIRTY_BLIT_CACHE) == 0u);
+        std::printf("  NM_DIRTY_BLIT_CACHE COLOR->COLOR emitted CCU_RESOLVE_CLEAN & cleared dirty bit OK\n");
+    }
     std::printf("ALL A650 r500 UNIT TESTS PASSED!\n");
     return 0;
 }

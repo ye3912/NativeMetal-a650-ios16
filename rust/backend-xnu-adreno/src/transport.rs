@@ -165,6 +165,12 @@ pub mod iokit {
     /// Executes an arbitrary `Tunnel`-mode ABI call directly on an IOKit `io_connect_t` without
     /// requiring `&mut IoKitAdrenoTransport` (used to run blocking `SUBMIT` / `SUBMIT_MANIFEST`
     /// ioctls outside `DeviceInner`'s mutex while serialized by a dedicated submit-ioctl mutex).
+    ///
+    /// Kernel contract assumption for `method::DOORBELL` (pending UniXNU kernel verification):
+    /// on non-`Unsupported` errors, `hdr.cons_idx` remaining behind `prod_idx` means the kernel
+    /// did not consume the slot (safe to disable ring and fall back to legacy `SUBMIT`), whereas
+    /// `hdr.cons_idx` advancing to `prod_idx` means the kernel already processed it (must return
+    /// the error without re-submitting).
     pub fn call_tunnel_raw(
         connect: IoConnect,
         selector: u32,

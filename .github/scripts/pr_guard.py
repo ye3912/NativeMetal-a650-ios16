@@ -16,7 +16,7 @@ WARN_LINES = 5000
 WARN_SINGLE_FILE_ADD = 1000
 ALLOW_LARGE_LABEL = "allow-large-pr"
 
-EXCLUDED_COUNT_PREFIXES = ("cpp/pm4-a740/third_party/",)
+EXCLUDED_COUNT_PREFIXES = ("cpp/pm4-a740/third_party/", "cpp/pm4-a650/third_party/")
 EXCLUDED_COUNT_FILES = {"Cargo.lock"}
 
 SOURCE_EXTS = {".c", ".h", ".cc", ".cpp", ".hpp", ".m", ".mm", ".rs", ".py", ".sh"}
@@ -38,20 +38,26 @@ HIGH_IMPACT_RULES = [
     ),
     (
         "Mesa Pin",
-        lambda p: p == "manifests/mesa_pin.json" or p.startswith("cpp/pm4-a740/third_party/"),
+        lambda p: p == "manifests/mesa_pin.json"
+        or p.startswith(("cpp/pm4-a740/third_party/", "cpp/pm4-a650/third_party/")),
         "Confirm pinned Mesa commit/XML headers stay bit-exact across chips.",
     ),
     (
-        "Shared A740/A750 Path",
+        "Shared A740/A750/A650 Path",
         lambda p: p in {
             "objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm",
             "cpp/pm4-a740/src/emitter.cpp",
             "cpp/pm4-a740/src/sysmem_3d.cpp",
             "cpp/pm4-a740/src/gmem_a740.cpp",
             "cpp/pm4-a740/src/ib_writer.cpp",
+            "cpp/pm4-a650/src/emitter.cpp",
+            "cpp/pm4-a650/src/sysmem_3d.cpp",
+            "cpp/pm4-a650/src/gmem_a740.cpp",
+            "cpp/pm4-a650/src/gmem_a650.cpp",
+            "cpp/pm4-a650/src/ib_writer.cpp",
             "rust/backend-xnu-adreno/src/transport.rs",
         },
-        "Please state A740/A750 verification status in the PR description.",
+        "Please state A740/A750/A650 verification status in the PR description.",
     ),
 ]
 

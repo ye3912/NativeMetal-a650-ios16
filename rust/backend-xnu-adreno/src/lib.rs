@@ -2846,6 +2846,14 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             .map(|_| ())
     }
 
+    /// Look up the kernel BO handle for a live host-imported resource token.
+    pub fn imported_bo_handle(&self, surf_tok: NmResourceToken) -> Option<u64> {
+        self.bos
+            .get(&surf_tok.id)
+            .filter(|b| b.token == surf_tok && b.is_imported)
+            .map(|b| b.handle)
+    }
+
     /// Record the exact GPU write fence for an imported scanout/companion IOSurface BO via
     /// 12-byte ASCII `"SFNC"` + LE u64 fence `SET_METADATA`, so DPU waits on this surface's
     /// true write fence instead of a global latest fence + fixed `late_us` heuristic.
@@ -2858,20 +2866,9 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             return Ok(());
         }
         let ios_handle = self
-            .bos
-            .get(&surf_tok.id)
-            .filter(|b| b.token == surf_tok && b.is_imported)
-            .map(|b| b.handle)
+            .imported_bo_handle(surf_tok)
             .ok_or(XnuAdrenoError::InvalidBoHandle)?;
-        let mut text = [0u8; NATIVE_ADRENO_ABI_METADATA_BYTES];
-        text[..4].copy_from_slice(b"SFNC");
-        text[4..12].copy_from_slice(&fence.to_le_bytes());
-        let meta_req = NativeAdrenoAbiMetadata {
-            handle: ios_handle,
-            bytes: 12,
-            reserved: 0,
-            text,
-        };
+        let meta_req = encode_sfnc_metadata(ios_handle, fence);
         self.transport
             .call_tunnel(method::SET_METADATA, as_bytes(&meta_req), &mut [])
             .map(|_| ())
@@ -5018,6 +5015,38 @@ pub struct PreparedBoFree {
 }
 
 unsafe impl Send for PreparedBoFree {}
+
+/// Build the 12-byte `"SFNC"` + LE u64 fence `SET_METADATA` payload.
+pub fn encode_sfnc_metadata(ios_handle: u64, fence: u64) -> NativeAdrenoAbiMetadata {
+    let mut text = [0u8; NATIVE_ADRENO_ABI_METADATA_BYTES];
+    text[..4].copy_from_slice(b"SFNC");
+    text[4..12].copy_from_slice(&fence.to_le_bytes());
+    NativeAdrenoAbiMetadata {
+        handle: ios_handle,
+        bytes: 12,
+        reserved: 0,
+        text,
+    }
+}
+
+/// Issue `"SFNC"` `SET_METADATA` directly on `(connect, selector)` WITHOUT holding `DeviceInner`.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+pub fn send_surface_fence_tunnel_raw(
+    connect: u32,
+    selector: u32,
+    ios_handle: u64,
+    fence: u64,
+) -> Result<(), XnuAdrenoError> {
+    let meta_req = encode_sfnc_metadata(ios_handle, fence);
+    crate::transport::iokit::call_tunnel_raw(
+        connect,
+        selector,
+        method::SET_METADATA,
+        as_bytes(&meta_req),
+        &mut [],
+    )
+    .map(|_| ())
+}
 
 /// Result of Step 2 (`execute_prepared_free_bo_tunnel_raw`) returned to `finish_free_bo`.
 pub struct PreparedBoFreeOutcome {
@@ -8012,7 +8041,7 @@ mod tests {
         let mut backend = XnuAdrenoBackend::new(RingMockXnuTransport::new(), 1).unwrap();
         assert!(backend.submit_ring_active());
         let ib = [0x7000_0001u32, 0x0000_0000u32];
-        // 1. 1000 sequential submits -> >2 full 480-slot wraparounds!
+        // 1. 1000 sequential submits -> >3 full 256-slot wraparounds!
         let mut prev_f = 0u64;
         for _ in 0..1000 {
             let f = backend.submit_ibs(&[&ib[..]], None, 0).unwrap();
@@ -8048,5 +8077,154 @@ mod tests {
             ..NativeAdrenoAbiSubmit::default()
         };
         assert!(matches!(h.try_submit(&dummy_sub, |_| unreachable!()), SubmitRingAttempt::Fallback));
+    }
+
+    fn make_ring_mock_backend(
+        stall_consumer: bool,
+        doorbell_err: Option<XnuAdrenoError>,
+        advance_cons_on_err: bool,
+    ) -> XnuAdrenoBackend<impl XnuAdrenoTransport + 'static> {
+        use core::sync::atomic::{AtomicU32, Ordering};
+        struct ErrorRingMock {
+            inner: MockXnuTransport,
+            ring: Box<NativeAdrenoSubmitRing>,
+            doorbells: u64,
+            legacy_submits: u64,
+            next_fence: u64,
+            stall_consumer: bool,
+            doorbell_err: Option<XnuAdrenoError>,
+            advance_cons_on_err: bool,
+        }
+        impl XnuAdrenoTransport for ErrorRingMock {
+            fn call_tunnel(
+                &mut self,
+                abi_method: u32,
+                input: &[u8],
+                output: &mut [u8],
+            ) -> Result<usize, XnuAdrenoError> {
+                if abi_method == method::DOORBELL {
+                    assert!(input.is_empty());
+                    self.doorbells += 1;
+                    let prod = unsafe {
+                        AtomicU32::from_ptr(&mut self.ring.hdr.prod_idx).load(Ordering::Acquire)
+                    };
+                    if let Some(err) = self.doorbell_err.take() {
+                        if self.advance_cons_on_err {
+                            unsafe {
+                                AtomicU32::from_ptr(&mut self.ring.hdr.cons_idx)
+                                    .store(prod, Ordering::Release);
+                            }
+                        }
+                        return Err(err);
+                    }
+                    self.next_fence += 1;
+                    let last_f = self.next_fence;
+                    self.ring.hdr.last_fence = last_f;
+                    if !self.stall_consumer {
+                        unsafe {
+                            AtomicU32::from_ptr(&mut self.ring.hdr.cons_idx)
+                                .store(prod, Ordering::Release);
+                        }
+                    }
+                    let rep = NativeAdrenoAbiSubmitReply { fence: last_f };
+                    output.copy_from_slice(as_bytes(&rep));
+                    return Ok(output.len());
+                }
+                if abi_method == method::SUBMIT {
+                    self.legacy_submits += 1;
+                }
+                self.inner.call_tunnel(abi_method, input, output)
+            }
+            fn map_cpu_view(&mut self, token: u32) -> Result<(*mut u8, usize), XnuAdrenoError> {
+                self.inner.map_cpu_view(token)
+            }
+            fn unmap_cpu_view(&mut self, token: u32, addr: *mut u8) -> Result<(), XnuAdrenoError> {
+                self.inner.unmap_cpu_view(token, addr)
+            }
+            fn map_submit_ring(&mut self) -> Option<*mut NativeAdrenoSubmitRing> {
+                Some(&mut *self.ring as *mut NativeAdrenoSubmitRing)
+            }
+            fn unmap_submit_ring(&mut self, _ptr: *mut NativeAdrenoSubmitRing) {}
+        }
+        let mut inner = MockXnuTransport::default();
+        inner.params_flags |= params_flags::SUBMIT_RING;
+        let mut ring: Box<NativeAdrenoSubmitRing> = unsafe {
+            let layout = std::alloc::Layout::new::<NativeAdrenoSubmitRing>();
+            let p = std::alloc::alloc_zeroed(layout) as *mut NativeAdrenoSubmitRing;
+            assert!(!p.is_null());
+            Box::from_raw(p)
+        };
+        ring.hdr.magic = submit_ring::MAGIC;
+        ring.hdr.version = submit_ring::VERSION;
+        ring.hdr.capacity = submit_ring::SLOTS as u32;
+        ring.hdr.slot_bytes = core::mem::size_of::<NativeAdrenoSubmitSlot>() as u32;
+        let mock = ErrorRingMock {
+            inner,
+            ring,
+            doorbells: 0,
+            legacy_submits: 0,
+            next_fence: 200,
+            stall_consumer,
+            doorbell_err,
+            advance_cons_on_err,
+        };
+        XnuAdrenoBackend::new(mock, 1).unwrap()
+    }
+
+    #[test]
+    fn test_submit_ring_full_falls_back_to_legacy() {
+        let mut backend = make_ring_mock_backend(true, None, false);
+        assert!(backend.submit_ring_active());
+        let ib = [0x7000_0001u32, 0x0000_0000u32];
+        for _ in 0..submit_ring::SLOTS {
+            let _ = backend.submit_ibs(&[&ib[..]], None, 0).unwrap();
+        }
+        assert_eq!(backend.submit_ring_hits, submit_ring::SLOTS as u64);
+        assert_eq!(backend.submit_ring_fallbacks, 0);
+        // 257th submit hits full ring -> clean Fallback to legacy method::SUBMIT.
+        let _ = backend.submit_ibs(&[&ib[..]], None, 0).unwrap();
+        assert_eq!(backend.submit_ring_hits, submit_ring::SLOTS as u64);
+        assert_eq!(backend.submit_ring_fallbacks, 1);
+        assert!(backend.submit_ring_active());
+    }
+
+    #[test]
+    fn test_submit_ring_doorbell_unsupported_disables_and_falls_back() {
+        let ib = [0x7000_0001u32, 0x0000_0000u32];
+        for err in [
+            XnuAdrenoError::UnsupportedMethod(method::DOORBELL),
+            XnuAdrenoError::IoKitError {
+                method: method::DOORBELL,
+                status: 0xe000_02c7u32 as i32,
+            },
+        ] {
+            let mut backend = make_ring_mock_backend(false, Some(err), false);
+            assert!(backend.submit_ring_active());
+            let _ = backend.submit_ibs(&[&ib[..]], None, 0).unwrap();
+            assert!(!backend.submit_ring_active());
+            assert_eq!(backend.submit_ring_hits, 0);
+            assert_eq!(backend.submit_ring_fallbacks, 1);
+        }
+    }
+
+    #[test]
+    fn test_submit_ring_doorbell_error_cons_idx_contract() {
+        let ib = [0x7000_0001u32, 0x0000_0000u32];
+        let generic_err = XnuAdrenoError::IoKitError {
+            method: method::DOORBELL,
+            status: -1,
+        };
+        // Case A: cons_idx unchanged -> kernel did not consume slot -> DisableRing + legacy fallback.
+        let mut unconsumed = make_ring_mock_backend(false, Some(generic_err.clone()), false);
+        let _ = unconsumed.submit_ibs(&[&ib[..]], None, 0).unwrap();
+        assert!(!unconsumed.submit_ring_active());
+        assert_eq!(unconsumed.submit_ring_fallbacks, 1);
+
+        // Case B: cons_idx advanced -> kernel already processed slot -> surface Err, do NOT double-submit.
+        let mut consumed = make_ring_mock_backend(false, Some(generic_err.clone()), true);
+        let res = consumed.submit_ibs(&[&ib[..]], None, 0);
+        assert_eq!(res, Err(generic_err));
+        assert!(consumed.submit_ring_active());
+        assert_eq!(consumed.submit_ring_fallbacks, 0);
     }
 }

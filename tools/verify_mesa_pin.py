@@ -112,13 +112,48 @@ def main() -> int:
             if repro_results[hdr]["sha256"] != info["sha256"]:
                 mismatches.append((hdr, info["sha256"], repro_results[hdr]["sha256"]))
 
+    # Also verify every sibling pm4-a*/third_party/mesa-registers tree matches pm4-a740 bit-for-bit.
+    extra_trees = [
+        p
+        for p in sorted((repo_root / "cpp").glob("pm4-a*/third_party/mesa-registers"))
+        if p.resolve() != reg_root.resolve()
+    ]
+    for sib_root in extra_trees:
+        sib_label = sib_root.relative_to(repo_root)
+        for _xml_rel, _mode, hdr_name in GEN_SPECS:
+            sib_hdr = sib_root / "generated" / hdr_name
+            if not sib_hdr.is_file():
+                mismatches.append((f"{sib_label}/generated/{hdr_name}", repro_results[hdr_name]["sha256"], "<MISSING>"))
+                continue
+            got_sha = sha256_bytes(sib_hdr.read_bytes())
+            exp_sha = repro_results[hdr_name]["sha256"]
+            if got_sha != exp_sha:
+                mismatches.append((f"{sib_label}/generated/{hdr_name}", exp_sha, got_sha))
+        for rel, info in extra_files.items():
+            sib_file = sib_root / rel
+            if not sib_file.is_file():
+                mismatches.append((f"{sib_label}/{rel}", info["sha256"], "<MISSING>"))
+                continue
+            got_sha = sha256_bytes(sib_file.read_bytes())
+            if got_sha != info["sha256"]:
+                mismatches.append((f"{sib_label}/{rel}", info["sha256"], got_sha))
+        sib_xml_root = sib_root / "xml"
+        if sib_xml_root.is_dir():
+            for p in sorted(sib_xml_root.rglob("*")):
+                if p.is_file():
+                    rel = str(p.relative_to(sib_root))
+                    if rel not in extra_files:
+                        mismatches.append((f"{sib_label}/{rel}", "<ABSENT>", sha256_bytes(p.read_bytes())))
+
     if mismatches:
         for hdr, exp, got in mismatches:
             print(f"MISMATCH {hdr}: expected={exp} got={got}", file=sys.stderr)
         return 1
 
+    checked_trees = [str(reg_root.relative_to(repo_root))] + [str(p.relative_to(repo_root)) for p in extra_trees]
     print(
-        f"PASS: all {len(GEN_SPECS)} Mesa XML headers bit-exact reproduced from pinned commit {MESA_COMMIT}"
+        f"PASS: all {len(GEN_SPECS)} Mesa XML headers bit-exact reproduced from pinned commit {MESA_COMMIT} "
+        f"(verified trees: {', '.join(checked_trees)})"
     )
     return 0
 

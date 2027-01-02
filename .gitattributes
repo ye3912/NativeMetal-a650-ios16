@@ -1,3 +1,5 @@
 cpp/pm4-a740/third_party/** linguist-vendored
 cpp/pm4-a740/third_party/mesa-registers/generated/** linguist-generated=true
+cpp/pm4-a650/third_party/** linguist-vendored
+cpp/pm4-a650/third_party/mesa-registers/generated/** linguist-generated=true
 manifests/** linguist-generated=true

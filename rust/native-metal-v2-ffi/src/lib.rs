@@ -1193,6 +1193,7 @@ enum PendingHeapOp {
 
 /// Zero-syscall inline atomic lock for short/uncontended critical sections (`NmV2CommandBatch::plan`,
 /// `pending_heap_ops`). Avoids ~1,200 `pthread_mutex_lock/unlock` dyld calls/frame on `ws_main_thread`.
+/// DL-3: Intentionally has no owner tracking or priority inheritance (trade-off for zero-syscall fast path).
 struct FastMutex<T> {
     locked: std::sync::atomic::AtomicBool,
     data: std::cell::UnsafeCell<T>,
@@ -2133,6 +2134,8 @@ pub extern "C" fn nm_v2_device_wait_idle(dev: *mut NmV2Device, timeout_ns: u64) 
             let Ok(mut g) = d.inner.lock() else {
                 return NM_V2_ERR_FAULT;
             };
+            // DL-4: Kernel contract assumption (pending UniXNU verification): `free_bo` called
+            // under `d.inner` must not block waiting on a concurrent submit trapped behind `d.inner`.
             g.poll_status_page_retire();
             g.retry_pending_bo_frees();
             g.drain_retired_fence_bo_frees(false);
@@ -4576,14 +4579,36 @@ pub extern "C" fn nm_v2_resource_note_surface_fence(
             return NM_V2_ERR_INVALID_ARG;
         }
         let d = unsafe { &*dev };
-        let Ok(mut g) = d.inner.lock() else {
-            return NM_V2_ERR_FAULT;
-        };
         let tok = NmResourceToken {
             id: token_id,
             generation: token_generation,
             kind: token_kind,
             flags: token_flags,
+        };
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+        if let Some((connect, selector)) = d.wait_fence_handle {
+            let ios_handle = {
+                let Ok(g) = d.inner.lock() else {
+                    return NM_V2_ERR_FAULT;
+                };
+                match g.backend.imported_bo_handle(tok) {
+                    Some(h) => h,
+                    None => {
+                        return map_ubwc_metadata_err(
+                            &backend_xnu_adreno::XnuAdrenoError::InvalidBoHandle,
+                        );
+                    }
+                }
+            };
+            return match backend_xnu_adreno::send_surface_fence_tunnel_raw(
+                connect, selector, ios_handle, fence,
+            ) {
+                Ok(()) => NM_V2_OK,
+                Err(e) => map_ubwc_metadata_err(&e),
+            };
+        }
+        let Ok(mut g) = d.inner.lock() else {
+            return NM_V2_ERR_FAULT;
         };
         match g.backend.note_surface_fence(tok, fence) {
             Ok(()) => NM_V2_OK,
@@ -5259,15 +5284,30 @@ pub extern "C" fn nm_v2_batch_merge_from(
         if d_batch.owner_device_id != s_batch.owner_device_id {
             return NM_V2_ERR_INVALID_ARG;
         }
-        let Ok(mut dp) = d_batch.plan.lock() else {
-            return NM_V2_ERR_FAULT;
-        };
-        let Ok(mut sp) = s_batch.plan.lock() else {
-            return NM_V2_ERR_FAULT;
-        };
-        match dp.append_from(&mut sp) {
-            Ok(()) => NM_V2_OK,
-            Err(_) => NM_V2_ERR_PLAN,
+        // Lock plans in canonical pointer-address order to prevent ABBA deadlock on concurrent
+        // cross-merges (`merge_from(A, B)` racing `merge_from(B, A)`).
+        if (dst as usize) < (src as usize) {
+            let Ok(mut dp) = d_batch.plan.lock() else {
+                return NM_V2_ERR_FAULT;
+            };
+            let Ok(mut sp) = s_batch.plan.lock() else {
+                return NM_V2_ERR_FAULT;
+            };
+            match dp.append_from(&mut sp) {
+                Ok(()) => NM_V2_OK,
+                Err(_) => NM_V2_ERR_PLAN,
+            }
+        } else {
+            let Ok(mut sp) = s_batch.plan.lock() else {
+                return NM_V2_ERR_FAULT;
+            };
+            let Ok(mut dp) = d_batch.plan.lock() else {
+                return NM_V2_ERR_FAULT;
+            };
+            match dp.append_from(&mut sp) {
+                Ok(()) => NM_V2_OK,
+                Err(_) => NM_V2_ERR_PLAN,
+            }
         }
     })
 }
@@ -21577,6 +21617,42 @@ mod tests {
             NM_V2_ERR_UNSUPPORTED
         );
 
+        nm_v2_device_destroy(dev);
+    }
+
+    #[test]
+    fn test_batch_merge_from_concurrent_cross_order() {
+        let mut dev: *mut NmV2Device = core::ptr::null_mut();
+        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
+        let mut a: *mut NmV2CommandBatch = core::ptr::null_mut();
+        let mut b: *mut NmV2CommandBatch = core::ptr::null_mut();
+        assert_eq!(nm_v2_batch_create(dev, &mut a), NM_V2_OK);
+        assert_eq!(nm_v2_batch_create(dev, &mut b), NM_V2_OK);
+
+        let a_addr = a as usize;
+        let b_addr = b as usize;
+        let bar = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let bar1 = std::sync::Arc::clone(&bar);
+        let bar2 = std::sync::Arc::clone(&bar);
+        let t1 = std::thread::spawn(move || {
+            bar1.wait();
+            for _ in 0..5000 {
+                let rc = nm_v2_batch_merge_from(a_addr as *mut NmV2CommandBatch, b_addr as *mut NmV2CommandBatch);
+                assert_eq!(rc, NM_V2_OK);
+            }
+        });
+        let t2 = std::thread::spawn(move || {
+            bar2.wait();
+            for _ in 0..5000 {
+                let rc = nm_v2_batch_merge_from(b_addr as *mut NmV2CommandBatch, a_addr as *mut NmV2CommandBatch);
+                assert_eq!(rc, NM_V2_OK);
+            }
+        });
+        t1.join().expect("thread 1");
+        t2.join().expect("thread 2");
+
+        nm_v2_batch_destroy(a);
+        nm_v2_batch_destroy(b);
         nm_v2_device_destroy(dev);
     }
 }

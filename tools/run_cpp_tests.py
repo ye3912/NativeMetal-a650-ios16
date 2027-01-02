@@ -707,9 +707,49 @@ def run_pm4_a740_tests(repo_root: Path) -> None:
         )
 
 
+def run_pm4_a650_tests(repo_root: Path) -> None:
+    pm4_dir = repo_root / "cpp/pm4-a650"
+    with tempfile.TemporaryDirectory() as td:
+        bin_path = Path(td) / "pm4_a650_test"
+        cmd = [
+            "g++",
+            "-std=c++20",
+            "-Wall",
+            "-Wextra",
+            "-Wno-missing-field-initializers",
+            "-Werror",
+            "-fsanitize=address,undefined",
+            "-fno-omit-frame-pointer",
+            f"-I{repo_root / 'schema/include'}",
+            f"-I{pm4_dir / 'include'}",
+            f"-I{pm4_dir / 'third_party/mesa-registers/generated'}",
+            str(pm4_dir / "src/ib_writer.cpp"),
+            str(pm4_dir / "src/emitter.cpp"),
+            str(pm4_dir / "src/sysmem_3d.cpp"),
+            str(pm4_dir / "src/gmem_a740.cpp"),
+            str(pm4_dir / "src/gmem_a650.cpp"),
+            str(pm4_dir / "src/ubwc_a740.cpp"),
+            str(pm4_dir / "src/descriptors_a740.cpp"),
+            str(pm4_dir / "tests/pm4_a650_test.cpp"),
+            "-o",
+            str(bin_path),
+        ]
+        subprocess.run(cmd, check=True)
+        subprocess.run([str(bin_path)], check=True)
+        for env_key, env_val in (
+            ("NM_A650_SMART_GMEM", "0"),
+            ("NATIVE_METAL_DISABLE_HW_VSC", "1"),
+        ):
+            sub_env = dict(os.environ)
+            sub_env[env_key] = env_val
+            subprocess.run([str(bin_path)], check=True, env=sub_env)
+        print("PASS: pm4_a650_test ASan/UBSan passed (default + kill-switch modes)")
+
+
 def main() -> int:
     repo_root = Path(__file__).resolve().parents[1]
     run_pm4_a740_tests(repo_root)
+    run_pm4_a650_tests(repo_root)
     run_compiler_shim_tests(repo_root)
     return 0
 

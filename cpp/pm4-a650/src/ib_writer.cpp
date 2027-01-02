@@ -1155,6 +1155,7 @@ NmEmitStatus IbWriter::emit_a740_sysmem_pre_color_clear_sync() {
         const char *e = getenv("NM_A650_KEEP_PRE_CLR_SYNC");
         return e && e[0] != '\0' && e[0] != '0';
     }();
+    // A650 status: default fast-skip pending targeted device verification; keep default unchanged.
     if (is_a650() && a650_ccu_mode() == 0 && !sA650KeepPreClrSync) {
         return NM_EMIT_OK;
     }
@@ -1567,6 +1568,14 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
         const char *e = getenv("NATIVE_METAL_DISABLE_UBWC_UCHE_COHERENT");
         return e && e[0] != '\0' && e[0] != '0';
     }();
+    // A650 barrier/fast-path gate inventory (r541/r542 audit):
+    //  - allow_a740_ubwc_uche (below): default false on A650 (r541 3/3 hangs vs r542 0 hangs /
+    //    54 min QQ); NATIVE_METAL_ALLOW_A650_UBWC_UCHE is debug/A-B only.
+    //  - Non-UBWC heap fast-sync (heap_ok_for_sp branch): intentionally kept enabled (r541_report_v2 §6.2).
+    //  - NM_DIRTY_BLIT_CACHE guards (Fast Path B, blit_dirty_for_inv, want_ccu_clean_blit):
+    //    include is_a650() alongside is_a750() so dirty A2D blit lines are never bypassed.
+    //  - Pending device verification (defaults intentionally unchanged):
+    //    pre_color_clear_sync, color_multi_mrt_incoherent, a740_clean_only, GRAS_MODE_CNTL=0.
     static const bool sAllowA650UbwcUche = []() {
         const char *e = getenv("NATIVE_METAL_ALLOW_A650_UBWC_UCHE");
         return e && e[0] != '\0' && e[0] != '0';
@@ -1673,13 +1682,14 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
     // (DEPTH->COLOR, COLOR->DEPTH, COLOR|DEPTH->COLOR, COLOR|DEPTH->COLOR|DEPTH), and bypass
     // when NM_DIRTY_BLIT_CACHE is set (e.g. deferred A2D clear-only pass).
     const bool is_heap_aliased = (resource_hints & 8u) != 0u;
+    // A650 status: `!is_a750()` residual gate pending device verification; keep default unchanged.
     const bool color_multi_mrt_incoherent =
         (!is_a750() && src_stages == NM_STAGE_COLOR_OUTPUT && dst_stages == NM_STAGE_COLOR_OUTPUT &&
          ccu_color_multi_mrt_or_layered_);
     if (fast_ccu && !is_heap_aliased && src_stages != 0u && src_stages == dst_stages &&
         ((src_stages == NM_STAGE_COLOR_OUTPUT && !color_multi_mrt_incoherent) ||
          src_stages == NM_STAGE_DEPTH_STENCIL) &&
-        (!is_a750() || (dirty_domains_ & NM_DIRTY_BLIT_CACHE) == 0u)) {
+        (!(is_a750() || is_a650()) || (dirty_domains_ & NM_DIRTY_BLIT_CACHE) == 0u)) {
         g_fs_ccu_saved.fetch_add(1u, std::memory_order_relaxed);
         g_fs_wfi_saved.fetch_add(1u, std::memory_order_relaxed);
         if (barrier_wfi_done_) {
@@ -1720,7 +1730,7 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
         (dst_stages == 0u) || ((dst_stages & (NM_STAGE_COLOR_OUTPUT | NM_STAGE_BLIT)) != 0u);
     const bool dst_wants_ccu_depth =
         (dst_stages == 0u) || ((dst_stages & (NM_STAGE_DEPTH_STENCIL | NM_STAGE_BLIT)) != 0u);
-    const bool blit_dirty_for_inv = is_a750() && has_dirty_blit;
+    const bool blit_dirty_for_inv = (is_a750() || is_a650()) && has_dirty_blit;
     const bool ccu_inv_color_needed =
         invalidate_reads && clean_ccu &&
         (fast_ccu
@@ -1762,7 +1772,7 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
         eff_clean_ccu && has_dirty_blit && !barrier_ccu_flushed_ &&
         (!fast_ccu ||
          is_explicit_untracked ||
-         (is_a750()
+         ((is_a750() || is_a650())
               ? (src_stages == 0u || dst_has_non_ccu || (src_stages & NM_STAGE_BLIT) != 0u)
               : (dst_has_non_ccu_color && (src_stages == 0u || (src_stages & NM_STAGE_BLIT) != 0u))) ||
          ccu_inv_color_needed ||
@@ -1854,6 +1864,7 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
             emitted_resolve_clean = true;
         }
     }
+    // A650 status: `!is_a750()` clean-only UCHE path pending device verification; keep default unchanged.
     const bool a740_clean_only =
         fast_sync && !is_a750() && !sDisableA740CacheCleanOnly &&
         (dirty_domains_ & NM_DIRTY_CP_MEM_WRITE) == 0u;
@@ -2551,6 +2562,7 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
         A6XX_TPL1_PS_ROTATION_CNTL(.dword = 0u),
         A6XX_TPL1_PS_SWIZZLE_CNTL(.dword = 0u),
         A6XX_RB_MODE_CNTL(.dword = 0x00000010u),
+        // A650 status: GRAS_MODE_CNTL=0 pending targeted device verification; keep default unchanged.
         GRAS_MODE_CNTL(A6XX, .dword = is_a650() ? 0x0u : 0x2u),
         A6XX_RB_UNKNOWN_8818(.dword = 0u),
         A6XX_RB_ALPHA_TEST_CNTL(.dword = 0u),
@@ -2728,6 +2740,8 @@ NmEmitStatus IbWriter::emit_a750_vpc_attr_buf(bool gmem, bool already_both_threa
     }
     const uint32_t sz = gmem ? NM_A750_GMEM_VPC_ATTR_SIZE : NM_A750_SYSMEM_VPC_ATTR_SIZE;
     const uint32_t base = gmem ? NM_A750_GMEM_VPC_ATTR_OFFSET : NM_A750_SYSMEM_VPC_ATTR_OFFSET;
+    (void)sz;
+    (void)base;
     NmEmitStatus st = NM_EMIT_OK;
     if (!already_both_threads) {
         const uint32_t both_threads = CP_THREAD_CONTROL_0_THREAD(CP_SET_THREAD_BOTH);

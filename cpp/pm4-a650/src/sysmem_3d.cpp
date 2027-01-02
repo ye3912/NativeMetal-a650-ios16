@@ -2577,6 +2577,7 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
         if (valid_regid(coord_zw_regid)) sv += 2u;
         eff_sysval_regs = sv;
     }
+    (void)eff_sysval_regs;
 
     const bool has_varyings = pl.num_nonpos_var > 0u;
     const bool uses_ij_persp = valid_regid(ij_regid[0]);
@@ -4322,6 +4323,7 @@ NmEmitStatus emit_sysmem_lrz_begin(IbWriter &writer, uint64_t lrz_scratch_va,
                                    uint32_t saved_clear_depth_bits,
                                    bool defer_lrz_clear_event) {
     lrz_out = NmSysmemLrzState{};
+    (void)saved_clear_depth_bits;
     if (writer.is_a650()) {
         return NM_EMIT_OK;
     }

@@ -13,9 +13,10 @@
 //! - Compiler revision changes (`rev_hash` mismatch) unlink and recreate fresh inodes
 //!   so any older process holding the previous inode stays valid until exit.
 
+use std::cell::UnsafeCell;
 use std::ffi::c_void;
 use std::fs::{self, File, OpenOptions};
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::ptr;
@@ -128,11 +129,9 @@ struct IdxHeader {
     _reserved: [u8; 24],
 }
 
-#[repr(C, align(64))]
-struct IdxSlot {
-    state: AtomicU32,
-    ns: u8,
-    _pad: [u8; 3],
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct IdxSlotBody {
     chip_id: u32,
     data_len: u32,
     data_offset: u64,
@@ -144,9 +143,21 @@ struct IdxSlot {
     _reserved: u64,
 }
 
+#[repr(C, align(64))]
+struct IdxSlot {
+    state: AtomicU32,
+    ns: UnsafeCell<u8>,
+    _pad: UnsafeCell<[u8; 3]>,
+    body: UnsafeCell<IdxSlotBody>,
+}
+
 const _: () = {
     assert!(core::mem::size_of::<IdxHeader>() == 64);
+    assert!(core::mem::size_of::<IdxSlotBody>() == 56);
     assert!(core::mem::size_of::<IdxSlot>() == 64);
+    assert!(core::mem::offset_of!(IdxSlot, ns) == 4);
+    assert!(core::mem::offset_of!(IdxSlot, body) == 8);
+    assert!(core::mem::offset_of!(IdxSlotBody, data_offset) == 8);
 };
 
 struct MmapRegion {
@@ -187,15 +198,18 @@ impl Drop for MmapRegion {
 }
 
 struct FlockGuard {
-    fd: i32,
+    file: File,
     locked: bool,
 }
 
 impl FlockGuard {
-    fn lock(fd: i32) -> Option<Self> {
-        let rc = unsafe { flock(fd, LOCK_EX) };
+    fn lock(file: &File) -> Option<Self> {
+        // Clone our own fd handle (same open file description) so rotation dropping
+        // the previous StoreInner.idx_file can never close/recycle the fd we unlock.
+        let cloned = file.try_clone().ok()?;
+        let rc = unsafe { flock(cloned.as_raw_fd(), LOCK_EX) };
         if rc == 0 {
-            Some(Self { fd, locked: true })
+            Some(Self { file: cloned, locked: true })
         } else {
             None
         }
@@ -206,10 +220,20 @@ impl Drop for FlockGuard {
     fn drop(&mut self) {
         if self.locked {
             unsafe {
-                let _ = flock(self.fd, LOCK_UN);
+                let _ = flock(self.file.as_raw_fd(), LOCK_UN);
             }
         }
     }
+}
+
+#[inline]
+fn file_id(file: &File) -> Option<(u64, u64)> {
+    file.metadata().ok().map(|m| (m.dev(), m.ino()))
+}
+
+#[inline]
+fn path_id(path: &Path) -> Option<(u64, u64)> {
+    fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
 }
 
 #[inline]
@@ -249,6 +273,7 @@ fn compute_record_crc(ns: u8, chip_id: u32, data_len: u32, key32: &[u8; 32], pay
 }
 
 struct StoreInner {
+    idx_id: (u64, u64),
     idx_file: File,
     dat_file: File,
     idx_map: MmapRegion,
@@ -293,7 +318,7 @@ impl ShaderStore {
 
         // Try writable open first; gracefully degrade to read-only if container is read-only.
         let lock_file = OpenOptions::new().read(true).write(true).create(true).open(&lock_path).ok();
-        let _init_guard = lock_file.as_ref().and_then(|f| FlockGuard::lock(f.as_raw_fd()));
+        let _init_guard = lock_file.as_ref().and_then(FlockGuard::lock);
 
         let mut writable = true;
         let idx_file = match OpenOptions::new().read(true).write(true).create(true).open(&idx_path) {
@@ -362,6 +387,7 @@ impl ShaderStore {
             (idx_file, dat_file)
         };
 
+        let idx_id = file_id(&idx_file)?;
         let idx_map = MmapRegion::map_file(idx_file.as_raw_fd(), IDX_FILE_BYTES, writable)?;
         let dat_len = dat_file.metadata().ok()?.len() as usize;
         let dat_map = if dat_len >= DAT_HEADER_BYTES {
@@ -376,6 +402,7 @@ impl ShaderStore {
             writable,
             lock_file,
             inner: RwLock::new(StoreInner {
+                idx_id,
                 idx_file,
                 dat_file,
                 idx_map,
@@ -392,18 +419,68 @@ impl ShaderStore {
         })
     }
 
-    fn recreate_fresh_inner(&self) -> Option<StoreInner> {
-        // F7: Unlink & recreate fresh inodes under FlockGuard(functions2.data), matching rev_hash
-        // mismatch semantics so any live process still mapping old inodes never SIGBUSes.
+    fn open_existing_inner_locked(&self) -> Option<StoreInner> {
         let idx_path = self.dir.join("functions0.data");
         let dat_path = self.dir.join("functions1.data");
-        let _ = fs::remove_file(&idx_path);
-        let _ = fs::remove_file(&dat_path);
+        let idx_file = OpenOptions::new().read(true).write(true).open(&idx_path).ok()?;
+        if idx_file.metadata().ok()?.len() != IDX_FILE_BYTES as u64 {
+            return None;
+        }
+        let mut hdr_bytes = [0u8; 64];
+        if idx_file.read_at(&mut hdr_bytes, 0).ok()? != 64 {
+            return None;
+        }
+        let magic = &hdr_bytes[0..8];
+        let ver = u32::from_le_bytes(hdr_bytes[8..12].try_into().unwrap());
+        let slots = u32::from_le_bytes(hdr_bytes[12..16].try_into().unwrap());
+        let file_rev = u64::from_le_bytes(hdr_bytes[16..24].try_into().unwrap());
+        if magic != IDX_MAGIC || ver != FORMAT_VERSION || slots != HASH_SLOTS as u32 || file_rev != self.rev_hash {
+            return None;
+        }
+        let dat_file = OpenOptions::new().read(true).write(true).open(&dat_path).ok()?;
+        let dat_len = dat_file.metadata().ok()?.len() as usize;
+        if dat_len < DAT_HEADER_BYTES {
+            return None;
+        }
+        let idx_id = file_id(&idx_file)?;
+        let idx_map = MmapRegion::map_file(idx_file.as_raw_fd(), IDX_FILE_BYTES, true)?;
+        let dat_map = MmapRegion::map_file(dat_file.as_raw_fd(), dat_len, false).map(Arc::new);
+        Some(StoreInner {
+            idx_id,
+            idx_file,
+            dat_file,
+            idx_map,
+            dat_map,
+        })
+    }
 
-        let new_idx = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&idx_path).ok()?;
+    fn recreate_fresh_inner(&self) -> Option<StoreInner> {
+        // F7: Build fully initialized temp files, then atomically rename `dat` -> `idx` under
+        // FlockGuard so concurrent openers never observe half-initialized files and live processes
+        // mapping previous inodes never SIGBUS.
+        static ROT_SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = ROT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let idx_path = self.dir.join("functions0.data");
+        let dat_path = self.dir.join("functions1.data");
+        let tmp_idx = self.dir.join(format!("functions0.data.tmp.{pid}.{seq}"));
+        let tmp_dat = self.dir.join(format!("functions1.data.tmp.{pid}.{seq}"));
+
+        struct TempCleanup<'a>(&'a Path, &'a Path, bool);
+        impl Drop for TempCleanup<'_> {
+            fn drop(&mut self) {
+                if self.2 {
+                    let _ = fs::remove_file(self.0);
+                    let _ = fs::remove_file(self.1);
+                }
+            }
+        }
+        let mut cleanup = TempCleanup(&tmp_idx, &tmp_dat, true);
+
+        let new_idx = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&tmp_idx).ok()?;
         new_idx.set_len(IDX_FILE_BYTES as u64).ok()?;
 
-        let new_dat = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&dat_path).ok()?;
+        let new_dat = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&tmp_dat).ok()?;
         let mut dat_hdr = [0u8; 64];
         dat_hdr[0..4].copy_from_slice(&DAT_MAGIC);
         dat_hdr[4..8].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
@@ -418,8 +495,21 @@ impl ShaderStore {
         idx_hdr[24..32].copy_from_slice(&(DAT_HEADER_BYTES as u64).to_le_bytes());
         new_idx.write_at(&idx_hdr, 0).ok()?;
 
+        let idx_id = file_id(&new_idx)?;
         let idx_map = MmapRegion::map_file(new_idx.as_raw_fd(), IDX_FILE_BYTES, true)?;
+
+        if fs::rename(&tmp_dat, &dat_path).is_err() {
+            return None;
+        }
+        if fs::rename(&tmp_idx, &idx_path).is_err() {
+            let _ = fs::remove_file(&tmp_idx);
+            cleanup.2 = false;
+            return None;
+        }
+        cleanup.2 = false;
+
         Some(StoreInner {
+            idx_id,
             idx_file: new_idx,
             dat_file: new_dat,
             idx_map,
@@ -480,13 +570,15 @@ impl ShaderStore {
                 if st != SLOT_READY {
                     continue;
                 }
-                if slot.ns != ns || slot.chip_id != chip_id ||
-                   slot.key_lo != k_lo || slot.key_hi != k_hi || slot.key_tail_xor != k_tail {
+                let s_ns = unsafe { ptr::read_volatile(slot.ns.get()) };
+                let s_body = unsafe { ptr::read_volatile(slot.body.get()) };
+                if s_ns != ns || s_body.chip_id != chip_id ||
+                   s_body.key_lo != k_lo || s_body.key_hi != k_hi || s_body.key_tail_xor != k_tail {
                     continue;
                 }
-                let offset = slot.data_offset;
-                let len = slot.data_len as usize;
-                let slot_crc = slot.crc32c;
+                let offset = s_body.data_offset;
+                let len = s_body.data_len as usize;
+                let slot_crc = s_body.crc32c;
                 if len == 0 || len > MAX_RECORD_PAYLOAD || offset < DAT_HEADER_BYTES as u64 {
                     continue;
                 }
@@ -563,10 +655,13 @@ impl ShaderStore {
                 target_idx = idx;
                 break;
             }
-            if st == SLOT_READY &&
-               slot.ns == ns && slot.chip_id == chip_id &&
-               slot.key_lo == k_lo && slot.key_hi == k_hi && slot.key_tail_xor == k_tail {
-                return Ok(true);
+            if st == SLOT_READY {
+                let s_ns = unsafe { ptr::read_volatile(slot.ns.get()) };
+                let s_body = unsafe { ptr::read_volatile(slot.body.get()) };
+                if s_ns == ns && s_body.chip_id == chip_id &&
+                   s_body.key_lo == k_lo && s_body.key_hi == k_hi && s_body.key_tail_xor == k_tail {
+                    return Ok(true);
+                }
             }
         }
         if hdr.used_slots.load(Ordering::Acquire) >= self.max_used_slots || target_idx == 0 {
@@ -605,15 +700,22 @@ impl ShaderStore {
 
         let slot = inner.slot(target_idx);
         unsafe {
-            let s_mut = (slot as *const IdxSlot) as *mut IdxSlot;
-            (*s_mut).ns = ns;
-            (*s_mut).chip_id = chip_id;
-            (*s_mut).data_len = payload.len() as u32;
-            (*s_mut).data_offset = cur_tail;
-            (*s_mut).crc32c = crc;
-            (*s_mut).key_lo = k_lo;
-            (*s_mut).key_hi = k_hi;
-            (*s_mut).key_tail_xor = k_tail;
+            ptr::write_volatile(slot.ns.get(), ns);
+            ptr::write_volatile(slot._pad.get(), [0u8; 3]);
+            ptr::write_volatile(
+                slot.body.get(),
+                IdxSlotBody {
+                    chip_id,
+                    data_len: payload.len() as u32,
+                    data_offset: cur_tail,
+                    crc32c: crc,
+                    _pad2: 0,
+                    key_lo: k_lo,
+                    key_hi: k_hi,
+                    key_tail_xor: k_tail,
+                    _reserved: 0,
+                },
+            );
         }
         slot.state.store(SLOT_READY, Ordering::Release);
         hdr.used_slots.fetch_add(1, Ordering::Relaxed);
@@ -630,28 +732,53 @@ impl ShaderStore {
             Ok(g) => g,
             Err(_) => return false,
         };
-        let _guard = match self.lock_file.as_ref().and_then(|f| FlockGuard::lock(f.as_raw_fd())) {
+        let _guard = match self.lock_file.as_ref().and_then(FlockGuard::lock) {
             Some(g) => Some(g),
             None => {
                 let inner_r = match self.inner.read() {
                     Ok(g) => g,
                     Err(_) => return false,
                 };
-                match FlockGuard::lock(inner_r.idx_file.as_raw_fd()) {
+                match FlockGuard::lock(&inner_r.idx_file) {
                     Some(g) => Some(g),
                     None => return false,
                 }
             }
         };
-        if let Ok(inner) = self.inner.read() {
-            match self.try_put_locked(&inner, ns, chip_id, key32, payload) {
-                Ok(ok) => return ok,
-                Err(()) => {}
+        let disk_idx_id = path_id(&self.dir.join("functions0.data"));
+        let need_adopt = {
+            let Ok(inner) = self.inner.read() else {
+                return false;
+            };
+            match disk_idx_id {
+                Some(did) if did != inner.idx_id => true,
+                Some(_) => {
+                    if let Ok(ok) = self.try_put_locked(&inner, ns, chip_id, key32, payload) {
+                        return ok;
+                    }
+                    false
+                }
+                None => false,
             }
-        } else {
-            return false;
+        };
+        if need_adopt {
+            if let Some(adopted) = self.open_existing_inner_locked() {
+                if let Ok(mut w) = self.inner.write() {
+                    *w = adopted;
+                } else {
+                    return false;
+                }
+                if let Ok(inner) = self.inner.read() {
+                    if let Ok(ok) = self.try_put_locked(&inner, ns, chip_id, key32, payload) {
+                        return ok;
+                    }
+                } else {
+                    return false;
+                }
+            }
         }
-        // Full store (slot count, probe length, or dat cap) -> rotate via unlink + recreate inodes.
+        // Full store (slot count, probe length, or dat cap) or missing/corrupt on-disk store
+        // -> rotate atomically via temp files + rename (dat -> idx).
         let fresh = match self.recreate_fresh_inner() {
             Some(f) => f,
             None => {
@@ -919,6 +1046,102 @@ mod tests {
         // Reopen validates fresh inode header survived cleanly.
         let store2 = ShaderStore::open(&dir, rev).unwrap();
         assert_eq!(store2.get(NS_PSO, 0x06050002, &k7).unwrap(), big);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_idx_slot_concurrent_volatile_consistency() {
+        let dir = temp_dir("idx_volatile");
+        let rev = hash_rev_str(b"r546-idx-volatile");
+        let store = Arc::new(ShaderStore::open(&dir, rev).unwrap());
+        let bar = Arc::new(Barrier::new(8));
+        let mut handles = Vec::new();
+        for t in 0..8u64 {
+            let s = Arc::clone(&store);
+            let b = Arc::clone(&bar);
+            handles.push(thread::spawn(move || {
+                b.wait();
+                for i in 0..64u64 {
+                    let k = make_key(10_000 + t * 100 + i);
+                    let mut p = vec![(t as u8) ^ (i as u8); 64 + (i as usize % 64)];
+                    p[0..8].copy_from_slice(&(t * 100 + i).to_le_bytes());
+                    assert!(s.put(NS_PSO, 0x06050002, &k, &p));
+                    // Immediately read back and verify neighboring thread keys stay intact.
+                    assert_eq!(s.get(NS_PSO, 0x06050002, &k).unwrap(), p);
+                    if i > 0 {
+                        let prev = make_key(10_000 + t * 100 + i - 1);
+                        let got = s.get(NS_PSO, 0x06050002, &prev).unwrap();
+                        assert_eq!(&got[0..8], &(t * 100 + i - 1).to_le_bytes());
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_dual_store_rotation_adoption_no_double_wipe() {
+        let dir = temp_dir("dual_rot");
+        let rev = hash_rev_str(b"r546-dual-rot");
+        let mut a = ShaderStore::open(&dir, rev).unwrap();
+        let mut b = ShaderStore::open(&dir, rev).unwrap();
+        a.max_used_slots = 3;
+        b.max_used_slots = 3;
+        let p = vec![0x42u8; 64];
+        let k1 = make_key(1);
+        let k2 = make_key(2);
+        let k3 = make_key(3);
+        let k4 = make_key(4);
+        let k5 = make_key(5);
+
+        assert!(a.put(NS_AIR, 0x06050002, &k1, &p));
+        assert!(a.put(NS_AIR, 0x06050002, &k2, &p));
+        assert!(a.put(NS_AIR, 0x06050002, &k3, &p));
+        assert_eq!(a.rotations(), 0);
+        // Process A rotates the store on k4.
+        assert!(a.put(NS_AIR, 0x06050002, &k4, &p));
+        assert_eq!(a.rotations(), 1);
+        // Process B still holds the old idx_id; under flock it must adopt A's rotated store
+        // instead of rotating/wiping a second time!
+        let mut p5 = vec![0x55u8; 64];
+        p5[0] = 0x99;
+        assert!(b.put(NS_AIR, 0x06050002, &k5, &p5));
+        assert_eq!(b.rotations(), 0, "stale handle must adopt peer-rotated store without double-wipe");
+        assert_eq!(b.get(NS_AIR, 0x06050002, &k4).unwrap(), p);
+        assert_eq!(a.get(NS_AIR, 0x06050002, &k5).unwrap(), p5);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_flock_guard_owns_cloned_fd_across_rotation() {
+        let dir = temp_dir("flock_own");
+        let rev = hash_rev_str(b"r546-flock-own");
+        let store = ShaderStore::open(&dir, rev).unwrap();
+        let (guard, old_fd, old_id) = {
+            let r = store.inner.read().unwrap();
+            let g = FlockGuard::lock(&r.idx_file).expect("flock");
+            assert_ne!(g.file.as_raw_fd(), r.idx_file.as_raw_fd());
+            (g, r.idx_file.as_raw_fd(), r.idx_id)
+        };
+        let fresh = store.recreate_fresh_inner().expect("rotate");
+        let new_id = fresh.idx_id;
+        assert_ne!(old_id, new_id);
+        {
+            let mut w = store.inner.write().unwrap();
+            *w = fresh; // drops old idx_file while guard is still alive
+        }
+        assert_eq!(file_id(&guard.file), Some(old_id));
+        let _ = old_fd;
+        drop(guard);
+        let new_guard = {
+            let r = store.inner.read().unwrap();
+            FlockGuard::lock(&r.idx_file).expect("flock on rotated idx")
+        };
+        assert_eq!(file_id(&new_guard.file), Some(new_id));
+        drop(new_guard);
         let _ = fs::remove_dir_all(&dir);
     }
 }

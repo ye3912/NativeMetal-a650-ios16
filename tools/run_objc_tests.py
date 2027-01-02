@@ -68,6 +68,7 @@ def run(cmd: list[str], **kwargs) -> None:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
+    ap.add_argument("--chip", choices=("a740", "a650"), default="a740")
     ap.add_argument("--mesa-src", default=os.environ.get("NM_MESA_SRC", ""))
     ap.add_argument("--mesa-build", default=os.environ.get("NM_MESA_BUILD", ""))
     args = ap.parse_args()
@@ -105,7 +106,8 @@ def main() -> int:
         if not ffi_a.is_file():
             raise SystemExit(f"Missing {ffi_a}")
 
-        pm4_dir = repo_root / "cpp/pm4-a740"
+        pm4_dir = repo_root / ("cpp/pm4-a650" if args.chip == "a650" else "cpp/pm4-a740")
+        pm4_sources = PM4_SOURCES + (("src/gmem_a650.cpp",) if args.chip == "a650" else ())
         objc_dir = repo_root / "objc/NativeAdrenoMetalV2"
         clang = [
             "xcrun",
@@ -128,7 +130,7 @@ def main() -> int:
         objc_flags = ["-fobjc-arc", "-Wno-deprecated-declarations"]
 
         objs: list[str] = []
-        for src_rel in PM4_SOURCES:
+        for src_rel in pm4_sources:
             obj = td_path / (Path(src_rel).stem + ".o")
             run(clang + ["-c", str(pm4_dir / src_rel), "-o", str(obj)])
             objs.append(str(obj))

@@ -2036,6 +2036,7 @@ struct NMV2DeferredIoSurface { NmV2ResourceInfo res; IOSurfaceRef surf; };
     // Pure C IOSurfaceRef handles (guaranteed back-pointer-FREE — NEVER store ObjC objects or
     // caller blocks here so no retain cycle can ever pin the kernel connection!).
     std::vector<NMV2DeferredIoSurface> _deferredIoSurfaces;
+    std::vector<NMV2DeferredIoSurface> _inFlightDeferredIoSurfaces;
     // R14-3: Pure-leaf lock + device-level mirrors for linearizable `didModifyRange:` fast-path.
     // Strict lock DAG: {_ioSurfaceRootCond, _shadowCond, encoder, buffer} -> _didModifyFastLock -> d.pending_cpu_writes.
     os_unfair_lock _didModifyFastLock;
@@ -2083,9 +2084,19 @@ struct NMV2DeferredIoSurface { NmV2ResourceInfo res; IOSurfaceRef surf; };
 }
 - (void)_deferIoSurfaceRelease:(IOSurfaceRef)surf resource:(NmV2ResourceInfo)res {
     if (!surf) return;
+    auto matches = [&](const NMV2DeferredIoSurface &e) {
+        return e.surf == surf && e.res.token_id == res.token_id &&
+               e.res.token_generation == res.token_generation;
+    };
     NMV2_LOCK(self) {
         for (const auto &e : _deferredIoSurfaces) {
-            if (e.surf == surf && e.res.token_id == res.token_id && e.res.token_generation == res.token_generation) {
+            if (matches(e)) {
+                CFRelease(surf);
+                return;
+            }
+        }
+        for (const auto &e : _inFlightDeferredIoSurfaces) {
+            if (matches(e)) {
                 CFRelease(surf);
                 return;
             }
@@ -2104,6 +2115,7 @@ struct NMV2DeferredIoSurface { NmV2ResourceInfo res; IOSurfaceRef surf; };
         if (_deferredIoSurfaces.empty() || !_dev) return NO;
         dev = _dev;
         pending.swap(_deferredIoSurfaces);
+        _inFlightDeferredIoSurfaces = pending;
     }
     std::vector<NMV2DeferredIoSurface> keep;
     std::vector<IOSurfaceRef> freed;
@@ -2114,21 +2126,45 @@ struct NMV2DeferredIoSurface { NmV2ResourceInfo res; IOSurfaceRef surf; };
             continue;
         }
         uint32_t ds = NM_V2_DESTROY_PENDING;
-        (void)nm_v2_resource_destroy_ex(dev, e.res.token_id, e.res.token_generation,
-                                        e.res.token_kind, e.res.token_flags, &ds);
-        if (ds == NM_V2_DESTROY_FREED) freed.push_back(e.surf);
-        else keep.push_back(e);
+        const int32_t rc = nm_v2_resource_destroy_ex(dev, e.res.token_id, e.res.token_generation,
+                                                     e.res.token_kind, e.res.token_flags, &ds);
+        // ffi returns (NM_V2_ERR_PLAN, NM_V2_DESTROY_FAILED) deterministically when the token is
+        // already gone from both the registry and backend BO table; real backend free failures
+        // return (NM_V2_ERR_BACKEND, NM_V2_DESTROY_FAILED) and stay queued for retry.
+        if (ds == NM_V2_DESTROY_FREED || (rc == NM_V2_ERR_PLAN && ds == NM_V2_DESTROY_FAILED)) {
+            freed.push_back(e.surf);
+        } else {
+            keep.push_back(e);
+        }
     }
     for (IOSurfaceRef s : freed) CFRelease(s);
+    std::vector<IOSurfaceRef> dupFreed;
     BOOL more = NO;
-    if (!keep.empty()) {
-        NMV2_LOCK(self) {
-            for (const auto &e : keep) {
-                if (e.res.token_id != 0ULL) more = YES;
+    NMV2_LOCK(self) {
+        _inFlightDeferredIoSurfaces.clear();
+        for (const auto &e : keep) {
+            BOOL dup = NO;
+            for (const auto &cur : _deferredIoSurfaces) {
+                if (cur.surf == e.surf && cur.res.token_id == e.res.token_id &&
+                    cur.res.token_generation == e.res.token_generation) {
+                    dup = YES;
+                    break;
+                }
+            }
+            if (dup) {
+                dupFreed.push_back(e.surf);
+            } else {
                 _deferredIoSurfaces.push_back(e);
             }
         }
+        for (const auto &cur : _deferredIoSurfaces) {
+            if (cur.res.token_id != 0ULL) {
+                more = YES;
+                break;
+            }
+        }
     }
+    for (IOSurfaceRef s : dupFreed) CFRelease(s);
     return more;
 }
 - (void)dealloc {
@@ -9840,6 +9876,17 @@ nmv2_ios_root_unlocked:
 
 - (int32_t)_commitBatchWithLiveSeeds:(NmV2CommandBatch *)batch
                             outFence:(uint64_t *)outFence {
+    return [self _commitBatchWithLiveSeeds:batch
+                                  outFence:outFence
+                             outFenceRoots:nullptr
+                         outFenceRootCount:nullptr];
+}
+
+- (int32_t)_commitBatchWithLiveSeeds:(NmV2CommandBatch *)batch
+                            outFence:(uint64_t *)outFence
+                       outFenceRoots:(NmV2ResourceInfo *)outFenceRoots
+                   outFenceRootCount:(uint32_t *)outFenceRootCount {
+    if (outFenceRootCount) *outFenceRootCount = 0u;
     if (!_dev || !batch) return NM_V2_ERR_BACKEND;
     _cpuDirtyEpoch.fetch_add(1ULL, std::memory_order_acq_rel);
     static dispatch_once_t cpuTagOnce;
@@ -10007,11 +10054,16 @@ nmv2_ios_root_unlocked:
     }
     if (crc == NM_V2_OK) {
         if (fenceRootCount > 0u && outFence && *outFence != 0ULL) {
-            const uint64_t sf = *outFence;
-            for (uint32_t fi = 0u; fi < fenceRootCount; ++fi) {
-                const NmV2ResourceInfo &fr = fenceRoots[fi];
-                (void)nm_v2_resource_note_surface_fence(
-                    _dev, fr.token_id, fr.token_generation, fr.token_kind, fr.token_flags, sf);
+            if (outFenceRoots && outFenceRootCount) {
+                memcpy(outFenceRoots, fenceRoots, (size_t)fenceRootCount * sizeof(NmV2ResourceInfo));
+                *outFenceRootCount = fenceRootCount;
+            } else {
+                const uint64_t sf = *outFence;
+                for (uint32_t fi = 0u; fi < fenceRootCount; ++fi) {
+                    const NmV2ResourceInfo &fr = fenceRoots[fi];
+                    (void)nm_v2_resource_note_surface_fence(
+                        _dev, fr.token_id, fr.token_generation, fr.token_kind, fr.token_flags, sf);
+                }
             }
         }
         logPassEmitPeriodic();
@@ -10051,6 +10103,8 @@ nmv2_ios_root_unlocked:
 // strictly WITHOUT holding `_directCommitLock`, marks `gpuSubmitted = YES`, and executes
 // `nm_v2_batch_commit_with_seeds` while holding `_directCommitLock` so no concurrent `!fenceRetired`
 // timeout can quarantine an overlapping range in the window before kernel submit!
+// DL-2: Post-commit advisory SFNC notifications run AFTER `_directCommitLock` is released;
+// keeping the lock only across `nm_v2_batch_commit_with_seeds` preserves quarantine atomicity.
 - (int32_t)_commitBatchWithDirectLease:(uint64_t)leaseId
                                  batch:(NmV2CommandBatch *)batch
                               outFence:(uint64_t *)outFence
@@ -10059,9 +10113,22 @@ nmv2_ios_root_unlocked:
     if (outFaulted) *outFaulted = NO;
     if (!_dev || !batch) return NM_V2_ERR_BACKEND;
     if (leaseId == 0ULL || !_shadowCond || !_directCommitLock) {
+        NmV2ResourceInfo fenceRoots[16];
+        uint32_t fenceRootCount = 0u;
         if (_directCommitLock) [_directCommitLock lock];
-        const int32_t crc = [self _commitBatchWithLiveSeeds:batch outFence:outFence];
+        const int32_t crc = [self _commitBatchWithLiveSeeds:batch
+                                                   outFence:outFence
+                                              outFenceRoots:fenceRoots
+                                          outFenceRootCount:&fenceRootCount];
         if (_directCommitLock) [_directCommitLock unlock];
+        if (crc == NM_V2_OK && fenceRootCount > 0u && outFence && *outFence != 0ULL) {
+            const uint64_t sf = *outFence;
+            for (uint32_t fi = 0u; fi < fenceRootCount; ++fi) {
+                const NmV2ResourceInfo &fr = fenceRoots[fi];
+                (void)nm_v2_resource_note_surface_fence(
+                    _dev, fr.token_id, fr.token_generation, fr.token_kind, fr.token_flags, sf);
+            }
+        }
         [self _maybeTrimOnKernelPressure];
         return crc;
     }
@@ -10154,8 +10221,21 @@ nmv2_ios_root_unlocked:
             mine->gpuSubmitted = YES;
         }
         [_shadowCond unlock];
-        const int32_t crc = [self _commitBatchWithLiveSeeds:batch outFence:outFence];
+        NmV2ResourceInfo fenceRoots[16];
+        uint32_t fenceRootCount = 0u;
+        const int32_t crc = [self _commitBatchWithLiveSeeds:batch
+                                                   outFence:outFence
+                                              outFenceRoots:fenceRoots
+                                          outFenceRootCount:&fenceRootCount];
         [_directCommitLock unlock];
+        if (crc == NM_V2_OK && fenceRootCount > 0u && outFence && *outFence != 0ULL) {
+            const uint64_t sf = *outFence;
+            for (uint32_t fi = 0u; fi < fenceRootCount; ++fi) {
+                const NmV2ResourceInfo &fr = fenceRoots[fi];
+                (void)nm_v2_resource_note_surface_fence(
+                    _dev, fr.token_id, fr.token_generation, fr.token_kind, fr.token_flags, sf);
+            }
+        }
         [self _maybeTrimOnKernelPressure];
         return crc;
     }
@@ -21108,6 +21188,7 @@ static NmEmitStatus nm_v2_pack_ubo_or_stage(NMV2CommandBuffer *cmdBuf,
                                     (int)buf->_childViewOverflow.load(std::memory_order_relaxed),
                                     (unsigned long)writers.count, w0 ? (int)w0->_committingTailBatch : -1);
                 }
+                // DL-5: Queue protocol assumes the writer CB chain advances (cb lock is not held here).
                 q->_queueCondWaiters += 1u;
                 [q->_queueCond wait];
                 q->_queueCondWaiters -= 1u;
