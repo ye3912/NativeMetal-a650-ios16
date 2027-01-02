@@ -564,6 +564,8 @@ public:
         break_sds_coalesce();
         // Guard (f): invalidate SYSMEM fast-chain state on any non-RM6_DIRECT_RENDER marker,
         // compute dispatch, blit, IB2 call, mode switch, or resolve event.
+        // Note: CP_EVENT_WRITE == CP_EVENT_WRITE7 == 70 (0x46) in adreno_pm4.xml.h, so
+        // A650's CP_EVENT_WRITE translation continues to hit `case CP_EVENT_WRITE7:`.
         switch (opcode) {
             case CP_SET_MARKER:
                 if (count == 0u || !payload ||

@@ -17906,6 +17906,15 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
             }
         }
         NMV2DeviceState *st = nm_v2_state(devObj);
+        // r546: Publish CPU writes to the Shared staging buffer before the GPU A2D blit reads it
+        // (fresh newBufferWithLength: allocations are not marked CPU-written; `self` is GPU-written).
+        NMV2Buffer *stageBuf = (NMV2Buffer *)stage;
+        if (st && st->_dev && stageBuf && stageBuf->_res.token_id != 0) {
+            nm_v2_resource_mark_cpu_written(st->_dev, stageBuf->_res.token_id,
+                                            stageBuf->_res.token_generation,
+                                            stageBuf->_res.token_kind,
+                                            stageBuf->_res.token_flags);
+        }
         if (st && st->_dev && _res.token_id != 0) {
             // r513: Ensure any prior user-queue GPU writes to this tiled/UBWC texture have retired
             // before submitting the _internalUploadQueue A2D upload blit (50ns status-page fast path if idle).

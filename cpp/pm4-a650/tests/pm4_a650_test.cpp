@@ -901,6 +901,72 @@ int main() {
         assert((w.dirty_domains() & IbWriter::NM_DIRTY_BLIT_CACHE) == 0u);
         std::printf("  NM_DIRTY_BLIT_CACHE COLOR->COLOR emitted CCU_RESOLVE_CLEAN & cleared dirty bit OK\n");
     }
+    // [TEST 9] A650 translated CP_EVENT_WRITE7 preserves logical event tracking (r546).
+    {
+        std::printf("[TEST 9] A650 CP_EVENT_WRITE7 translation preserves event tracking...\n");
+        IbLimits lim{};
+        lim.chip_id = NM_ADRENO650_CHIP_ID;
+        lim.emit_ib1_preamble = false;
+        lim.max_dwords_per_ib = 4096;
+        IbWriter w(lim);
+        assert(w.ensure_budget(256, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
+
+        // 9a: Non-resolve event (CCU_CLEAN_COLOR) outside barrier must NOT dirty all 4 domains.
+        w.clear_dirty_domains();
+        const uint32_t ev_clean_color = CCU_CLEAN_COLOR;
+        assert(w.emit_pkt7(CP_EVENT_WRITE7, &ev_clean_color, 1u) == NM_EMIT_OK);
+        assert(w.dirty_domains() == 0u &&
+               "A650 CCU_CLEAN_COLOR must not fall through to default dirty-all tracking");
+
+        // 9b: CCU_RESOLVE outside barrier must dirty NM_DIRTY_BLIT_CACHE and NOT UCHE/IMAGE.
+        w.clear_dirty_domains();
+        const uint32_t ev_resolve = CCU_RESOLVE;
+        assert(w.emit_pkt7(CP_EVENT_WRITE7, &ev_resolve, 1u) == NM_EMIT_OK);
+        const uint32_t d_res = w.dirty_domains();
+        assert((d_res & IbWriter::NM_DIRTY_BLIT_CACHE) != 0u &&
+               "A650 CCU_RESOLVE must set NM_DIRTY_BLIT_CACHE");
+        assert((d_res & (IbWriter::NM_DIRTY_UCHE_WRITE | IbWriter::NM_DIRTY_IMAGE_WRITE)) == 0u &&
+               "A650 CCU_RESOLVE must not fall through to default UCHE/IMAGE dirty");
+
+        // 9c: LRZ_FLUSH_INVALIDATE must NOT dirty all domains.
+        w.clear_dirty_domains();
+        const uint32_t ev_lrz = LRZ_FLUSH_INVALIDATE;
+        assert(w.emit_pkt7(CP_EVENT_WRITE7, &ev_lrz, 1u) == NM_EMIT_OK);
+        assert(w.dirty_domains() == 0u &&
+               "A650 LRZ_FLUSH_INVALIDATE must not fall through to default dirty-all tracking");
+
+        // 9d: SUBPASS_FENCE (0x35, !write_en) translates to CP_WAIT_FOR_IDLE and sets last_pkt_was_wfi.
+        const uint32_t ev_subpass = 0x35u;
+        assert(w.emit_pkt7(CP_EVENT_WRITE7, &ev_subpass, 1u) == NM_EMIT_OK);
+        assert(w.last_pkt_was_wfi());
+
+        SegmentedBatch out{};
+        assert(w.finish(out) == NM_EMIT_OK);
+        static_assert(CP_EVENT_WRITE == CP_EVENT_WRITE7,
+                      "A6XX CP_EVENT_WRITE and A7XX CP_EVENT_WRITE7 must share opcode 70 (0x46)");
+        uint32_t saw_ev = 0u, saw_wfi = 0u;
+        bool saw_flush_color_ts = false;
+        for (size_t i = 0; i < out.words.size();) {
+            uint32_t h0 = out.words[i], ty = h0 >> 28;
+            if (ty == 4u) {
+                i += 1u + (h0 & 0x7Fu);
+            } else if (ty == 7u) {
+                uint32_t op = (h0 >> 16) & 0x7Fu, cnt = h0 & 0x7FFFu;
+                if (op == CP_EVENT_WRITE) {
+                    if (saw_ev == 0u && cnt == 4u && (out.words[i + 1u] & 0x3Fu) == 0x1Du) {
+                        saw_flush_color_ts = true; // CCU_CLEAN_COLOR (0x21) -> PC_CCU_FLUSH_COLOR_TS (0x1D)
+                    }
+                    ++saw_ev;
+                }
+                if (op == CP_WAIT_FOR_IDLE) ++saw_wfi;
+                i += 1u + cnt;
+            } else {
+                break;
+            }
+        }
+        assert(saw_ev == 3u && saw_wfi == 1u && saw_flush_color_ts);
+        std::printf("  CP_EVENT_WRITE7->CP_EVENT_WRITE tracking (clean/resolve/lrz/wfi) OK\n");
+    }
     std::printf("ALL A650 r500 UNIT TESTS PASSED!\n");
     return 0;
 }

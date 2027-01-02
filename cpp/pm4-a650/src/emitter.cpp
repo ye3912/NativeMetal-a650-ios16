@@ -3567,8 +3567,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
         const uint32_t bpp = pixel_format_bpp(cp.pixel_format);
         if (hw_fmt == FMT6_NONE || bpp == 0u) return false;
         B2tA2dPlan plan{};
+        // r546: Match B2T emit site (TPL1_A2D_BLT_CNTL / r2d_src_buffer_unaligned is absent on A650).
         return plan_b2t_t2b_a2d(c.opcode == NM_CMD_BLIT_COPY_BUFFER_TO_TEXTURE, cp, hw_fmt, sw, ifmt, bpp,
-                                sDisableB2tUnalignedA2d, sB2tUnalignedA2dMinBytes, plan);
+                                sDisableB2tUnalignedA2d || writer.is_a650(), sB2tUnalignedA2dMinBytes, plan);
     };
     auto is_cp_memcpy_blit_rec = [&](const NmCommandRecord &c) -> bool {
         if (sDisableCpMemcpy) return false;
